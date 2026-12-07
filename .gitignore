@@ -1,0 +1,27 @@
+# Local registration & personal documents (MUST NOT be committed)
+Regis/
+regis/
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# OS / Editor artifacts
+.DS_Store
+.vscode/
+.idea/
+
+# Frontend build & dependencies
+node_modules/
+.next/
+dist/
+out/
+
+# C++ solver build artifacts
+solver/build/
+solver/*.out
+solver/solver

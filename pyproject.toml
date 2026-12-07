@@ -1,0 +1,14 @@
+[project]
+name = "tailorgrid-ithackathon"
+version = "0.1.0"
+description = "2D Irregular Fabric Cutting Layout (Marker Making) Solver, Checker, and Web Visualizer for IT Hackathon 2026"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "shapely>=2.0.0",
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["checker/tests"]
