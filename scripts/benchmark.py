@@ -71,8 +71,10 @@ def main():
     args = ap.parse_args()
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    solver = args.solver if args.solver else os.path.join(repo, "solver", "build", "nfp_clipper_solver.exe")
-    checker = os.path.join(repo, "build", "checker.exe")
+    build_dir = os.path.join(repo, "build")
+    suffix = ".exe" if os.name == "nt" else ""
+    solver = args.solver or os.path.join(build_dir, f"nfp_clipper_solver{suffix}")
+    checker = os.path.join(build_dir, f"checker{suffix}")
     files = sorted(glob.glob(os.path.join(repo, "data", "train", "*.json")))
     selected = files[:: args.stride][: args.count]
 

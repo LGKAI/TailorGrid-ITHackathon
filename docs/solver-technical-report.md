@@ -16,10 +16,10 @@ Hệ thống thống nhất vào cấu trúc `solver/` + `checker/` + `scripts/`
 
 | Thành phần | Tệp | Chức năng |
 |---|---|---|
-| **Solver chính (Exact NFP + Clipper2 + ML/UCB1)** | `solver/src/nfp_clipper_solver.cpp` | Tổng Minkowski chính xác trên từng cặp đa giác con lồi + `Clipper2::Union` (khe gọn `GAP_NFP = 1.038 mm`, adaptive `simp_tol`), Strip-Windowed `Clipper2::Difference`, 6 heuristic chọn đỉnh NFP (BLF, Wall-Hug, Cavity-First, Min-X-Center), mở rộng 8 góc ($45^\circ$) cho bộ gọn, **ML 7 đặc trưng hình học** xếp hạng ưu tiên mảnh + **UCB1 Multi-Armed Bandit** phân bổ ngân sách đa luồng 6 nhân. |
-| **Solver bổ trợ (0 dependency)** | `solver/src/solver.cpp` | Phân rã lồi Hertel-Mehlhorn + Pair-Mating tự động + nén hình trụ tuần hoàn (Periodic Cylinder) + GLS / Ruin & Recreate đa luồng 6 nhân. |
+| **Solver chính (Exact NFP + Clipper2 + ML/UCB1)** | `solver/nfp_clipper_solver.cpp` | Tổng Minkowski chính xác trên từng cặp đa giác con lồi + `Clipper2::Union` (khe gọn `GAP_NFP = 1.038 mm`, adaptive `simp_tol`), Strip-Windowed `Clipper2::Difference`, 6 heuristic chọn đỉnh NFP (BLF, Wall-Hug, Cavity-First, Min-X-Center), mở rộng 8 góc ($45^\circ$) cho bộ gọn, **ML 7 đặc trưng hình học** xếp hạng ưu tiên mảnh + **UCB1 Multi-Armed Bandit** phân bổ ngân sách đa luồng 6 nhân. |
+| **Solver bổ trợ (0 dependency)** | `solver/solver.cpp` | Phân rã lồi Hertel-Mehlhorn + Pair-Mating tự động + nén hình trụ tuần hoàn (Periodic Cylinder) + GLS / Ruin & Recreate đa luồng 6 nhân. |
 | **Local Checker chính thức** | `checker/checker.py` | Kiểm duyệt chặt schema bằng Python + `Shapely` + `STRtree` (kèm 496 dòng `pytest`). |
-| **Self-Checker C++17** | `solver/src/checker.cpp` | Kiểm tra vector độc lập không dependency, chạy nhanh trong pipeline benchmark. |
+| **Self-Checker C++17** | `solver/checker.cpp` | Kiểm tra vector độc lập không dependency, chạy nhanh trong pipeline benchmark. |
 | **Benchmark & SVG** | `scripts/benchmark.py` | Đo đạc hàng loạt trên `data/train/`, kiểm chứng 100% hợp lệ và xuất ảnh `.svg`. |
 
 ---

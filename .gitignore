@@ -1,6 +1,5 @@
-# Local registration & personal documents (MUST NOT be committed)
-Regis/
-regis/
+# Local completed registration form
+/docs/01 - Hồ sơ đăng ký IT Hackathon - Cơm Gà.docx
 
 # Python virtual environment & caches
 .venv/
@@ -22,12 +21,9 @@ dist/
 out/
 
 # C++ solver build artifacts
-build/
-solver/build/
-solver/third_party/
+/build/
+/third_party/
 solver/*.out
-solver/solver
 *.exe
 *.o
 *.obj
-third_party/

@@ -1,45 +1,66 @@
 # TailorGrid - IT Hackathon 2026
 
-Giải pháp Web và thuật toán tối ưu hóa sơ đồ cắt vải 2D (2D Irregular Strip Packing / Marker Making) cho cuộc thi **IT Hackathon 2026** (Đoàn Khoa CNTT - Trường ĐH Quốc tế, ĐHQG-HCM).
+TailorGrid tối ưu sơ đồ cắt vải 2D để xếp được nhiều bộ rập hoàn chỉnh nhất có thể. Hiện có solver C++17, checker và công cụ benchmark. Giao diện web và API đang ở giai đoạn thiết kế.
 
 ## Cấu trúc thư mục
 
-- `checker/` — Bộ kiểm tra tính hợp lệ độc lập bằng Python (`Shapely`) bám sát quy chuẩn của đề thi: khớp bản sao cứng (chỉ xoay + dời, sai số <= 0,000001 mm), nằm trong vải `[0, L] x [0, W]`, khe dao cắt >= 1 mm (đa giác-đa giác, đa giác-hình tròn, hình tròn-hình tròn), đủ bộ hoàn chỉnh, tính `n` và `WA`.
-- `scripts/` — Công cụ phân tích bộ dữ liệu huấn luyện (`analyze_dataset.py`).
-- `data/` — Bộ dữ liệu huấn luyện 1000 file JSON (`data/train/set_000000.json` đến `set_000999.json`).
-- `docs/` — Tài liệu cuộc thi, [hướng dẫn chuẩn bị](docs/hackathon-preparation.md), [phân tích dữ liệu](docs/dataset-analysis.md) và [báo cáo kỹ thuật solver](docs/solver-technical-report.md).
-- `solver/` — Khung cho lõi thuật toán C++17 (Chặng 2 & Chặng 4).
-- `backend/` — Khung cho API FastAPI (Chặng 3).
-- `frontend/` — Khung cho giao diện Web + SVG Viewer (Chặng 3).
-
-## Cài đặt môi trường Python (Chặng 1)
-
-Yêu cầu đã cài `uv` và Python >= 3.11:
-
-```bash
-uv sync
+```text
+TailorGrid-ITHackathon/
+├── README.md
+├── pyproject.toml             # Cấu hình Python và pytest
+├── uv.lock                    # Phiên bản thư viện Python
+├── solver/
+│   ├── nfp_clipper_solver.cpp # Solver chính dùng Clipper2
+│   ├── solver.cpp             # Solver bổ trợ
+│   ├── checker.cpp            # Checker C++ dùng khi benchmark
+│   └── mini_json.hpp           # Bộ đọc JSON dùng chung cho mã C++
+├── checker/                   # Checker Python và các ca kiểm thử
+├── backend/                   # Thiết kế API
+├── frontend/                  # Thiết kế giao diện và trình xem SVG
+├── scripts/                   # Benchmark và phân tích dữ liệu
+├── data/train/                # 1.000 tệp JSON huấn luyện
+└── docs/                      # Đề thi, thể lệ, biểu mẫu và báo cáo
 ```
 
-## Sử dụng Local Checker
+Tài liệu dự án gồm [hướng dẫn chuẩn bị](docs/hackathon-preparation.md), [phân tích dữ liệu](docs/dataset-analysis.md) và [báo cáo kỹ thuật solver](docs/solver-technical-report.md).
 
-Kiểm tra một file lời giải JSON với file đầu vào tương ứng:
+## Cài đặt và biên dịch trên Windows
 
-```bash
-.venv/bin/python -m checker.checker <input.json> <output.json>
+Cần Git, Python 3.11 trở lên, `uv` và trình biên dịch `g++` hỗ trợ C++17, ví dụ MinGW-w64. Chạy các lệnh sau trong PowerShell từ thư mục gốc. Lệnh clone Clipper2 chỉ cần chạy ở lần thiết lập đầu tiên.
+
+```powershell
+uv sync --locked
+git clone --depth 1 https://github.com/AngusJohnson/Clipper2.git third_party/Clipper2
+New-Item -ItemType Directory -Force build | Out-Null
+
+$clipper = 'third_party/Clipper2/CPP/Clipper2Lib'
+g++ -O3 -std=c++17 -pthread -I "$clipper/include" `
+    solver/nfp_clipper_solver.cpp `
+    "$clipper/src/clipper.engine.cpp" "$clipper/src/clipper.offset.cpp" `
+    "$clipper/src/clipper.rectclip.cpp" "$clipper/src/clipper.triangulation.cpp" `
+    -o build/nfp_clipper_solver.exe
+
+g++ -O3 -std=c++17 solver/checker.cpp -o build/checker.exe
 ```
 
-Chạy bộ unit test cho checker:
+Git bỏ qua thư mục môi trường `.venv/`, thư viện tải về trong `third_party/` và kết quả sinh ra trong `build/`.
 
-```bash
-.venv/bin/pytest -v checker/tests
+## Chạy solver và kiểm tra kết quả
+
+```powershell
+./build/nfp_clipper_solver.exe data/train/set_000000.json build/placements.json 10.0
+./build/checker.exe data/train/set_000000.json build/placements.json
+uv run --locked python -m checker.checker data/train/set_000000.json build/placements.json
 ```
 
-## Phân tích bộ dữ liệu huấn luyện
+Tham số cuối của solver là ngân sách tìm kiếm tính bằng giây. Kết quả `build/placements.json` chứa tọa độ các mảnh đã đặt. Hai checker cục bộ kiểm tra tính hợp lệ và báo số bộ hoàn chỉnh cùng diện tích vải thừa.
 
-Chạy script thống kê toàn bộ 1000 file trong `data/train/` và xuất báo cáo ra `docs/dataset-analysis.md`:
+## Kiểm thử và benchmark
 
-```bash
-.venv/bin/python scripts/analyze_dataset.py
+```powershell
+uv run --locked pytest -q
+uv run --locked python scripts/benchmark.py --count 3 --stride 100 --time 10.0 --svg build/preview.svg
+uv run --locked python scripts/analyze_dataset.py
 ```
 
-Xem chi tiết kết quả thống kê tại [báo cáo phân tích dữ liệu](docs/dataset-analysis.md).
+Benchmark chạy solver và checker C++ đã biên dịch trong `build/`. Tùy chọn `--svg` lưu sơ đồ của ca đầu tiên nếu kết quả hợp lệ. Script phân tích dữ liệu ghi báo cáo vào `docs/dataset-analysis.md`.
