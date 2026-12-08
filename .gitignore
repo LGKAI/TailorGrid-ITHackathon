@@ -24,6 +24,7 @@ out/
 # C++ solver build artifacts
 build/
 solver/build/
+solver/third_party/
 solver/*.out
 solver/solver
 *.exe

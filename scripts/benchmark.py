@@ -67,10 +67,11 @@ def main():
     ap.add_argument("--time", type=float, default=5.0, help="Time limit per test (sec)")
     ap.add_argument("--stride", type=int, default=50, help="Stride through train files")
     ap.add_argument("--svg", type=str, default="", help="Optional SVG output path for first test")
+    ap.add_argument("--solver", type=str, default="", help="Optional custom solver executable path")
     args = ap.parse_args()
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    solver = os.path.join(repo, "build", "solver.exe")
+    solver = args.solver if args.solver else os.path.join(repo, "solver", "build", "nfp_clipper_solver.exe")
     checker = os.path.join(repo, "build", "checker.exe")
     files = sorted(glob.glob(os.path.join(repo, "data", "train", "*.json")))
     selected = files[:: args.stride][: args.count]
