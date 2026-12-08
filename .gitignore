@@ -22,6 +22,11 @@ dist/
 out/
 
 # C++ solver build artifacts
+build/
 solver/build/
 solver/*.out
 solver/solver
+*.exe
+*.o
+*.obj
+third_party/
