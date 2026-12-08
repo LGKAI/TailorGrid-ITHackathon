@@ -1,4 +1,4 @@
-#include "../common/mini_json.hpp"
+#include "mini_json.hpp"
 #include "clipper2/clipper.h"
 
 #include <algorithm>

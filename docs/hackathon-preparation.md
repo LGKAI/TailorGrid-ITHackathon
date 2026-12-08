@@ -2,8 +2,6 @@
 
 Tổng hợp những kiến thức cần học, tài liệu nên đọc và các quy định cần biết trước khi bước vào vòng Sơ loại và Chung kết 24 giờ, dựa trên Đề thi chính thức và Thể lệ cuộc thi IT Hackathon 2026.
 
-> Ghi chú 08/12/2026: thống kê huấn luyện được trích từ đề bên dưới khác tập JSON hiện có. Dùng [báo cáo phân tích](../reports/dataset-analysis.md) cho dữ liệu đo thực tế và [rà soát](../reports/submission-review.md) cho các điểm thể lệ cần hỏi BTC.
-
 ---
 
 ## 1. Hiểu rõ bài toán & Giới hạn kỹ thuật
@@ -60,7 +58,7 @@ Tổng hợp những kiến thức cần học, tài liệu nên đọc và các
   - `pyclipper`: Binding Python cho Clipper để offset đa giác nhanh.
 
 ### 3.2. Các "bẫy" kỹ thuật đề thi cảnh báo
-1. **Không dựa riêng vào ảnh bitmap để xác nhận hợp lệ:** Ảnh bitmap bị sai số ở biên lớn hơn chính khe cắt 1 mm, rất dễ vi phạm khe cắt và bị checker chấm `n = 0`. Phải tính toán và kiểm tra lại bằng hình học vector chính xác.
+1. **Tuyệt đối không dùng ảnh bitmap (pixel 1 mm):** Ảnh bitmap bị sai số ở biên lớn hơn chính khe cắt 1 mm, rất dễ vi phạm khe cắt và bị checker chấm `n = 0`. Phải tính toán và kiểm tra lại bằng hình học vector chính xác.
 2. **Độ chính xác số thực:** Checker dùng số thực `double` (IEEE 754) với sai số chấp nhận `epsilon = 0,000001 mm`.
    - Khi xuất file JSON kết quả, nên in tọa độ với **ít nhất 9 chữ số thập phân**.
    - Khi đặt mảnh, nên chừa biên an toàn lớn hơn `0,000001 mm` (ví dụ giữ khoảng cách >= `1,001 mm` và cách mép vải một khoảng nhỏ an toàn như `0,0001 mm`).

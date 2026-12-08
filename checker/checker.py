@@ -1,7 +1,7 @@
 """Exact local geometric checker for IT Hackathon 2026 fabric cutting layouts.
 
 Follows the official problem specification in:
-`docs/competition/problem-statement.docx`.
+`docs/02 - Đề thi IT Hackathon 2026.docx`.
 """
 
 from __future__ import annotations

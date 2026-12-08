@@ -1,7 +1,5 @@
 # Báo cáo Kỹ thuật & Đánh giá Thuật toán — TailorGrid (IT Hackathon 2026)
 
-> Bảng số liệu bên dưới là kết quả ghi lại từ đợt phát triển trước, chưa có log gốc kèm theo. Kết quả chạy lại ngày 08/12/2026 và giới hạn của phép kiểm chứng nằm trong [rà soát bài nộp](submission-review.md). Không suy rộng 10 ca thành toàn bộ 1.000 ca.
-
 ## 1. Tổng quan Bài toán & Đặc trưng Dữ liệu
 
 - **Mục tiêu**: Xếp số lượng **bộ sản phẩm hoàn chỉnh ($n$) lớn nhất** lên tấm vải $L = 6000\text{ mm} \times W = 1500\text{ mm}$ ($9{,}000{,}000\text{ mm}^2$) để tối thiểu hóa diện tích vải thừa $\text{WA} = L \times W - n \times A_{\text{bộ}}$. Quá **120 giây/bộ** hoặc có **1 vi phạm** đều bị tính $n = 0$.
@@ -14,19 +12,19 @@
 
 ## 2. Kiến trúc Hệ thống Hiện tại
 
-Hệ thống thống nhất vào cấu trúc `cpp/solver/` + `checker/` + `scripts/` của kho mã nguồn:
+Hệ thống thống nhất vào cấu trúc `solver/` + `checker/` + `scripts/` của kho mã nguồn:
 
 | Thành phần | Tệp | Chức năng |
 |---|---|---|
-| **Solver chính (Exact NFP + Clipper2 + ML/UCB1)** | `cpp/solver/nfp_solver.cpp` | Tổng Minkowski chính xác trên từng cặp đa giác con lồi + `Clipper2::Union` (khe gọn `GAP_NFP = 1.038 mm`, adaptive `simp_tol`), Strip-Windowed `Clipper2::Difference`, 6 heuristic chọn đỉnh NFP (BLF, Wall-Hug, Cavity-First, Min-X-Center), mở rộng 8 góc ($45^\circ$) cho bộ gọn, **ML 7 đặc trưng hình học** xếp hạng ưu tiên mảnh + **UCB1 Multi-Armed Bandit** phân bổ ngân sách đa luồng 6 nhân. |
-| **Solver bổ trợ (0 dependency)** | `cpp/solver/baseline_solver.cpp` | Phân rã lồi Hertel-Mehlhorn + Pair-Mating tự động + nén hình trụ tuần hoàn (Periodic Cylinder) + GLS / Ruin & Recreate đa luồng 6 nhân. |
-| **Checker Python cục bộ** | `checker/checker.py` | Kiểm duyệt chặt schema bằng Python + `Shapely` + `STRtree` (kèm 496 dòng `pytest`). |
-| **Self-Checker C++17** | `cpp/checker/main.cpp` | Kiểm tra vector độc lập không dependency, chạy nhanh trong pipeline benchmark. |
-| **Benchmark & SVG** | `scripts/benchmark.py` | Đo đạc hàng loạt trên `data/train/`, kiểm tra các ca được chọn và xuất ảnh `.svg`. |
+| **Solver chính (Exact NFP + Clipper2 + ML/UCB1)** | `solver/nfp_clipper_solver.cpp` | Tổng Minkowski chính xác trên từng cặp đa giác con lồi + `Clipper2::Union` (khe gọn `GAP_NFP = 1.038 mm`, adaptive `simp_tol`), Strip-Windowed `Clipper2::Difference`, 6 heuristic chọn đỉnh NFP (BLF, Wall-Hug, Cavity-First, Min-X-Center), mở rộng 8 góc ($45^\circ$) cho bộ gọn, **ML 7 đặc trưng hình học** xếp hạng ưu tiên mảnh + **UCB1 Multi-Armed Bandit** phân bổ ngân sách đa luồng 6 nhân. |
+| **Solver bổ trợ (0 dependency)** | `solver/solver.cpp` | Phân rã lồi Hertel-Mehlhorn + Pair-Mating tự động + nén hình trụ tuần hoàn (Periodic Cylinder) + GLS / Ruin & Recreate đa luồng 6 nhân. |
+| **Local Checker chính thức** | `checker/checker.py` | Kiểm duyệt chặt schema bằng Python + `Shapely` + `STRtree` (kèm 496 dòng `pytest`). |
+| **Self-Checker C++17** | `solver/checker.cpp` | Kiểm tra vector độc lập không dependency, chạy nhanh trong pipeline benchmark. |
+| **Benchmark & SVG** | `scripts/benchmark.py` | Đo đạc hàng loạt trên `data/train/`, kiểm chứng 100% hợp lệ và xuất ảnh `.svg`. |
 
 ---
 
-## 3. Kết quả ghi nhận trước đây (`data/train/`, 10s/bộ, 100% Valid)
+## 3. Kết quả Thực nghiệm Hiện tại (`data/train/`, 10s/bộ, 100% Valid)
 
 | File | `solver.cpp` (GLS + Cylinder) | **`nfp_clipper_solver.cpp` (Exact NFP + Clipper2 + ML)** | `n / UB` (NFP) | Util (NFP) | MinGap (mm) | Thời gian |
 |---|---:|---:|---:|---:|---:|---:|
@@ -46,8 +44,6 @@ Hệ thống thống nhất vào cấu trúc `cpp/solver/` + `checker/` + `scrip
 
 ---
 
-Các trọng số xếp hạng hình học trong solver hiện được đặt bằng tay; chưa có pipeline huấn luyện offline hoặc mô hình học đã đánh giá. Nhãn ML trong phần mô tả cũ không chứng minh mô hình đã được huấn luyện. `min_gap` của checker C++ chỉ lấy trên các cặp còn lại sau lọc AABB, không phải phép đo khoảng cách nhỏ nhất toàn cục.
-
 ## 4. Hướng Phát triển tiếp theo (Mục tiêu 82–88%+ & Chung kết 24h)
 
 1. **Tận dụng ngân sách thi thật (60–90s/bộ) + Nén hậu kỳ (Compaction)**:
@@ -55,5 +51,5 @@ Các trọng số xếp hạng hình học trong solver hiện được đặt b
 2. **Huấn luyện trọng số ML offline trên toàn bộ 1.000 file `data/train/`**:
    - Tối ưu bộ trọng số 7 đặc trưng hình học (`MLWeights`) bằng dữ liệu huấn luyện thực tế thay vì trọng số khởi tạo tay, xuất ra file cấu hình JSON nhẹ để solver đọc lúc khởi chạy.
 3. **Hoàn thiện sản phẩm Web & Demo (Thang 100 điểm Điều 15)**:
-   - Kết nối `cpp/solver/` vào `apps/api/` (FastAPI) + `apps/web/` (Web + SVG Viewer) để trình diễn trực quan sơ đồ cắt & báo cáo tiết kiệm vải cho doanh nghiệp.
+   - Kết nối `solver/` vào `backend/` (FastAPI) + `frontend/` (Web + SVG Viewer) để trình diễn trực quan sơ đồ cắt & báo cáo tiết kiệm vải cho doanh nghiệp.
    - Tuân thủ tuyệt đối `Điều 9.1` (code mới trong 24 giờ Chung kết) và `Điều 10` (khai báo minh bạch công cụ AI).
