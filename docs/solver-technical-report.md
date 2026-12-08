@@ -4,7 +4,7 @@
 
 - **Mục tiêu**: Xếp số lượng **bộ sản phẩm hoàn chỉnh ($n$) lớn nhất** lên tấm vải $L = 6000\text{ mm} \times W = 1500\text{ mm}$ ($9{,}000{,}000\text{ mm}^2$) để tối thiểu hóa diện tích vải thừa $\text{WA} = L \times W - n \times A_{\text{bộ}}$. Quá **120 giây/bộ** hoặc có **1 vi phạm** đều bị tính $n = 0$.
 - **Ràng buộc hình học**: Xoay tự do $[0^\circ, 360^\circ)$ **không lật** ($\epsilon = 10^{-6}\text{ mm}$), nằm trọn trong $[0, L] \times [0, W]$, khoảng cách giữa hai mảnh bất kỳ $\ge 1\text{ mm}$, đủ bộ hoàn chỉnh, hỗ trợ cả đa giác lõm (3–256 đỉnh) và hình tròn (`radius`).
-- **Đặc trưng `data/train/` (1.000 file — xem chi tiết tại `docs/dataset_analysis.md`)**:
+- **Đặc trưng `data/train/` (1.000 file — xem chi tiết trong [báo cáo phân tích dữ liệu](dataset-analysis.md))**:
   - `6 – 16` loại mảnh/bộ, `9 – 40` mảnh/bộ (TB `25.0`), `4 – 96` đỉnh/đa giác (TB `40.3`).
   - **71.87% đa giác lõm**, **15.91% có 3 đỉnh gần thẳng hàng**, đường kính tối đa `603.49 mm`, cận trên lý thuyết $n_{\text{UB}}$ từ `6 – 44` bộ (TB `22.5`).
 
