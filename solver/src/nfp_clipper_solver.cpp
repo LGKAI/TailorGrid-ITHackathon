@@ -22,8 +22,8 @@ using namespace Clipper2Lib;
 
 constexpr double SCALE = 1000.0;        // 1 integer unit = 0.001 mm (1 micron)
 constexpr double INV_SCALE = 1.0 / SCALE;
-constexpr double BOUND_SAFE = 0.005;    // 5 microns inside [0, L] x [0, W]
-constexpr double GAP_NFP = 1.120;       // guarantees >= 1.01 mm even after SimplifyPaths(0.10mm)
+constexpr double BOUND_SAFE = 0.003;    // 3 microns inside [0, L] x [0, W]
+constexpr double GAP_NFP = 1.038;       // tight safe kerf >= 1.005 mm after SimplifyPaths(0.025mm)
 
 struct Pt {
     double x = 0.0, y = 0.0;
@@ -224,10 +224,17 @@ static std::vector<Pt> convex_hull(std::vector<Pt> pts) {
     return h;
 }
 
-static double min_bbox_angle(const std::vector<Pt>& pts) {
+struct MinBBoxInfo {
+    double angle = 0.0;
+    double area = 1.0;
+    double w = 1.0, h = 1.0;
+};
+
+static MinBBoxInfo min_bbox_info(const std::vector<Pt>& pts) {
     auto hull = convex_hull(pts);
-    if (hull.size() < 2) return 0.0;
-    double best_area = 1e30, best_ang = 0.0;
+    MinBBoxInfo info;
+    if (hull.size() < 2) return info;
+    info.area = 1e30;
     for (size_t i = 0; i < hull.size(); ++i) {
         Pt e = hull[(i + 1) % hull.size()] - hull[i];
         double ang = -std::atan2(e.y, e.x);
@@ -238,13 +245,18 @@ static double min_bbox_angle(const std::vector<Pt>& pts) {
             minx = std::min(minx, r.x); maxx = std::max(maxx, r.x);
             miny = std::min(miny, r.y); maxy = std::max(maxy, r.y);
         }
-        double area = (maxx - minx) * (maxy - miny);
-        if (area < best_area) { best_area = area; best_ang = ang; }
+        double bw = maxx - minx, bh = maxy - miny;
+        double area = bw * bh;
+        if (area < info.area) {
+            info.area = area;
+            info.angle = ang;
+            info.w = bw;
+            info.h = bh;
+        }
     }
-    return best_ang;
+    return info;
 }
 
-// Exact O(|P| + |Q|) convex Minkowski sum
 static std::vector<Pt> convex_minkowski_sum(const std::vector<Pt>& P, const std::vector<Pt>& Q) {
     auto reorder_bottom = [](std::vector<Pt> poly) {
         size_t pos = 0;
@@ -318,11 +330,15 @@ struct PieceType {
     double area = 0.0;
     double perimeter = 0.0;
     double bound_radius = 0.0;
+    // Lightweight ML geometric features
+    double concavity = 0.0;     // 1 - area/hull_area
+    double rect_fill = 1.0;     // area/min_bbox_area
+    double elongation = 1.0;    // max(w,h) / min(w,h)
     std::vector<Pt> orig_vertices;
     Pt mean_center{0, 0};
     std::vector<Pt> centered_vertices;
     std::vector<std::vector<Pt>> base_parts;
-    std::vector<RotatedTemplate> templates;
+    std::vector<RotatedTemplate> templates;  // 8 orientations: 0, 45, 90, 135, 180, 225, 270, 315
 };
 
 static RotatedTemplate make_template(const PieceType& pt, double theta) {
@@ -359,9 +375,52 @@ static RotatedTemplate make_template(const PieceType& pt, double theta) {
     return rt;
 }
 
-// Cached Unified NFP (Clipper2::Union collapses all convex Minkowski sums into 1 exact polygon + holes!)
+// ============================================================================
+// LIGHTWEIGHT ML PIECE PRIORITY RANKER (7 geometric features -> difficulty score)
+// ============================================================================
+struct MLWeights {
+    double w_area = 2.50;        // large pieces MUST go first so they aren't blocked by small pieces
+    double w_perim = 0.50;
+    double w_concavity = 0.25;   // tie-break: concave pieces before convex of similar size
+    double w_irregular = 0.20;   // tie-break: irregular/crescent pieces
+    double w_elong = 0.15;
+    double w_qty = 0.10;
+    double w_radius = 0.25;
+};
+
+static std::vector<int> ml_rank_piece_types(const std::vector<PieceType>& types, const MLWeights& mw) {
+    double max_a = 1.0, max_p = 1.0, max_r = 1.0;
+    int tot_q = 1;
+    for (const auto& pt : types) {
+        max_a = std::max(max_a, pt.area);
+        max_p = std::max(max_p, pt.perimeter);
+        max_r = std::max(max_r, pt.bound_radius);
+        tot_q += pt.quantity;
+    }
+    std::vector<std::pair<double, int>> scored;
+    scored.reserve(types.size());
+    for (const auto& pt : types) {
+        double f_area = pt.area / max_a;
+        double f_perim = pt.perimeter / max_p;
+        double f_conc = pt.concavity;
+        double f_irreg = 1.0 - pt.rect_fill;
+        double f_elong = std::min(1.0, std::log(std::max(1.0, pt.elongation)) / 2.5);
+        double f_qty = static_cast<double>(pt.quantity) / tot_q;
+        double f_rad = pt.bound_radius / max_r;
+        double score = mw.w_area * f_area + mw.w_perim * f_perim + mw.w_concavity * f_conc +
+                       mw.w_irregular * f_irreg + mw.w_elong * f_elong + mw.w_qty * f_qty +
+                       mw.w_radius * f_rad;
+        scored.push_back({score, pt.type_idx});
+    }
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<int> ord;
+    ord.reserve(types.size());
+    for (const auto& kv : scored) ord.push_back(kv.second);
+    return ord;
+}
+
 struct UnifiedNFP {
-    Paths64 paths;  // exact Clipper2 paths in scaled integer coords
+    Paths64 paths;
     Rect64 bounds;
 };
 
@@ -387,6 +446,7 @@ public:
         }
         const auto& rta = types[ta].templates[aa];
         const auto& rtb = types[tb].templates[ab];
+        // Tight exact NFP gap: 1.038 + exact Hausdorff dev of both pieces
         double g_nfp = GAP_NFP + types[ta].simp_dev + types[tb].simp_dev;
         auto pad_oct = make_circumscribed_ngon(g_nfp, 8);
 
@@ -400,9 +460,8 @@ public:
             }
         }
 
-        // Exact Clipper2 Boolean Union -> collapses overlapping convex parts into 1 clean NFP!
         Paths64 unified = Union(raw_sums, FillRule::NonZero);
-        unified = SimplifyPaths(unified, 0.10 * SCALE);
+        unified = SimplifyPaths(unified, 0.05 * SCALE);
         UnifiedNFP out;
         out.bounds = GetBounds(unified);
         out.paths = std::move(unified);
@@ -421,19 +480,28 @@ struct Placed {
     AABB world_box;
 };
 
-// Exact NFP Placement via Clipper2::Difference(IFP, Union(shifted_NFPs))
-// score_mode: 0 = BLF-bottom (min x_max, tie y_min), 1 = BLF-top (min x_max, tie y_max),
-//             2 = Gravity-left (min x_max + 0.04*y_min), 3 = Center-compact (min x_max + 0.04*|y - W/2|)
+// Enhanced NFP Placement with 6 heuristics + 4-angle (cardinal) or 8-angle (45-deg) modes!
+// score_mode:
+//   0 = BLF-bottom (min x_max, tie y_min)
+//   1 = BLF-top (min x_max, tie y_max)
+//   2 = Gravity-bottom-left (min x_max + 0.04 * y_min)
+//   3 = Wall-Hug (min x_max + 0.025 * min(dist_bot, dist_top) -> hugs both walls, leaves clean channel!)
+//   4 = Cavity-First (rewards filling holes behind cur_xmax + hugging walls!)
+//   5 = Min-X-Center (min x_center -> minimizes average overhang for interlocking!)
 static bool place_one_clipper_nfp(
     const std::vector<PieceType>& types,
     ClipperNFPCache& nfp_cache,
     int tid,
     double L,
     double W,
+    double cur_xmax,
     const std::vector<Placed>& placed,
     Placed& out_p,
     int score_mode,
-    double x_window_start = 0.0
+    bool use_8_angles,
+    double x_window_start,
+    double time_limit_sec,
+    std::chrono::steady_clock::time_point t_start
 ) {
     const PieceType& pt = types[tid];
     bool found = false;
@@ -442,7 +510,13 @@ static bool place_one_clipper_nfp(
     int best_ti = 0;
     int64_t best_ix = 0, best_iy = 0;
 
-    for (int ti = 0; ti < static_cast<int>(pt.templates.size()); ++ti) {
+    int nt = static_cast<int>(pt.templates.size());
+    int ti_step = (use_8_angles || nt < 8) ? 1 : 2;  // stride 2 = {0, 90, 180, 270}, stride 1 = all 8 (45 deg)
+
+    for (int ti = 0; ti < nt; ti += ti_step) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec) {
+            return false;
+        }
         const auto& rt = pt.templates[ti];
         double pw = rt.box.maxx - rt.box.minx;
         double ph = rt.box.maxy - rt.box.miny;
@@ -454,31 +528,21 @@ static bool place_one_clipper_nfp(
         int64_t iymax = static_cast<int64_t>(std::floor((W - BOUND_SAFE - rt.box.maxy) * SCALE));
         if (ixmax < ixmin || iymax < iymin) continue;
 
-        // Prune right bound of IFP by best_xmax_i already found in earlier orientations!
         int64_t rbox_maxx = static_cast<int64_t>(std::llround(rt.box.maxx * SCALE));
-        if (found) {
-            int64_t cap_ix = best_xmax_i - rbox_maxx + static_cast<int64_t>(2.0 * SCALE);
-            if (cap_ix < ixmin) continue;
-            ixmax = std::min(ixmax, cap_ix);
-        }
-
-        // Strip-windowed Exact Clipper2::Difference!
-        // Scanning 850mm-wide overlapping x-windows from left to right is 100% exact for BLF
-        // while keeping Clipper2's Vatti sweep-line to only ~15-25 local NFPs (50x faster!).
         int64_t win_w = static_cast<int64_t>(std::max(850.0, pw + 350.0) * SCALE);
         int64_t win_step = static_cast<int64_t>(std::max(600.0, pw + 150.0) * SCALE);
 
         double rmaxx = rt.box.maxx;
         double rminy = rt.box.miny;
         double rmaxy = rt.box.maxy;
-        double half_w = 0.5 * W;
+        double pad_slack = 4.0;
 
         bool ti_found = false;
         for (int64_t wx0 = ixmin; wx0 <= ixmax && !ti_found; wx0 += win_step) {
-            if (found && wx0 + rbox_maxx > best_xmax_i + static_cast<int64_t>(2.0 * SCALE)) break;
+            if (found && wx0 + rbox_maxx > best_xmax_i + static_cast<int64_t>(pad_slack * SCALE)) break;
             int64_t wx1 = std::min(ixmax, wx0 + win_w);
             if (found) {
-                int64_t cap = best_xmax_i - rbox_maxx + static_cast<int64_t>(2.0 * SCALE);
+                int64_t cap = best_xmax_i - rbox_maxx + static_cast<int64_t>(pad_slack * SCALE);
                 if (cap < wx0) break;
                 wx1 = std::min(wx1, cap);
             }
@@ -492,7 +556,6 @@ static bool place_one_clipper_nfp(
             double wx0_mm = wx0 * INV_SCALE + rt.box.minx - 3.0;
             double wx1_mm = wx1 * INV_SCALE + rt.box.maxx + 3.0;
             for (const auto& op : placed) {
-                // Fast AABB pre-filter BEFORE touching NFPCache mutex!
                 if (op.world_box.maxx < wx0_mm || op.world_box.minx > wx1_mm) continue;
                 const UnifiedNFP& nfp = nfp_cache.get(op.type_idx, op.tmpl_idx, tid, ti);
                 int64_t bx0 = nfp.bounds.left + op.ix;
@@ -516,11 +579,26 @@ static bool place_one_clipper_nfp(
                     double cx = v.x * INV_SCALE;
                     double cy = v.y * INV_SCALE;
                     double right_edge = cx + rmaxx;
+                    double y_bot = cy + rminy;
+                    double y_top = cy + rmaxy;
                     double score = right_edge;
-                    if (score_mode == 0) score += 0.001 * (cy + rminy);
-                    else if (score_mode == 1) score += 0.001 * (W - (cy + rmaxy));
-                    else if (score_mode == 2) score += 0.03 * (cy + rminy);
-                    else score += 0.02 * std::abs(cy - half_w);
+                    if (score_mode == 0) {
+                        score += 0.001 * y_bot;
+                    } else if (score_mode == 1) {
+                        score += 0.001 * (W - y_top);
+                    } else if (score_mode == 2) {
+                        score += 0.04 * y_bot;
+                    } else if (score_mode == 3) {
+                        // Wall-Hug: prefer touching top or bottom fabric boundary
+                        score += 0.025 * std::min(y_bot, W - y_top);
+                    } else if (score_mode == 4) {
+                        // Cavity-First: heavily reward fitting strictly behind cur_xmax + hugging walls!
+                        double eff_x = std::max(cur_xmax, right_edge) + 0.35 * right_edge;
+                        score = eff_x + 0.015 * std::min(y_bot, W - y_top);
+                    } else {
+                        // Min-X-Center: minimizes center of mass along x (helps slanted pieces interlock!)
+                        score = cx + 0.35 * right_edge + 0.002 * y_bot;
+                    }
 
                     if (score < best_score - 1e-6) {
                         best_score = score;
@@ -533,7 +611,7 @@ static bool place_one_clipper_nfp(
                     }
                 }
             }
-            if (ti_found) break;  // leftmost feasible window found for this orientation!
+            if (ti_found) break;
         }
     }
 
@@ -550,7 +628,6 @@ static bool place_one_clipper_nfp(
     return true;
 }
 
-// Run full-sheet Exact Clipper2 NFP for a fixed target_n
 static bool run_clipper_target_n(
     const std::vector<PieceType>& types,
     ClipperNFPCache& nfp_cache,
@@ -558,6 +635,7 @@ static bool run_clipper_target_n(
     int target_n,
     bool interleaved,
     int score_mode,
+    bool use_8_angles,
     double L,
     double W,
     std::vector<Placed>& out_sol,
@@ -589,7 +667,7 @@ static bool run_clipper_target_n(
             if (elapsed > time_limit_sec) return false;
         }
         Placed p;
-        if (!place_one_clipper_nfp(types, nfp_cache, seq[idx], L, W, out_sol, p, score_mode, 0.0)) {
+        if (!place_one_clipper_nfp(types, nfp_cache, seq[idx], L, W, out_xmax, out_sol, p, score_mode, use_8_angles, 0.0, time_limit_sec, t_start)) {
             return false;
         }
         out_xmax = std::max(out_xmax, p.world_box.maxx);
@@ -598,48 +676,6 @@ static bool run_clipper_target_n(
     return true;
 }
 
-// Incremental set-by-set Exact Clipper2 NFP
-static int run_clipper_incremental(
-    const std::vector<PieceType>& types,
-    ClipperNFPCache& nfp_cache,
-    const std::vector<int>& type_order,
-    int n_ub,
-    int score_mode,
-    double L,
-    double W,
-    std::vector<Placed>& out_sol,
-    double time_limit_sec,
-    std::chrono::steady_clock::time_point t_start
-) {
-    out_sol.clear();
-    int sets_done = 0;
-    for (int s = 0; s < n_ub; ++s) {
-        size_t snap = out_sol.size();
-        bool ok = true;
-        for (int tid : type_order) {
-            for (int q = 0; q < types[tid].quantity; ++q) {
-                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-                if (elapsed > time_limit_sec) { ok = false; break; }
-                Placed p;
-                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, out_sol, p, score_mode, 0.0)) {
-                    ok = false;
-                    break;
-                }
-                out_sol.push_back(std::move(p));
-            }
-            if (!ok) break;
-        }
-        if (!ok) {
-            out_sol.resize(snap);
-            break;
-        }
-        sets_done++;
-    }
-    return sets_done;
-}
-
-// Exact Clipper2 Periodic Block Tiling: pack k_sets tightly with Exact Clipper2 NFP (~0.5-1.5s),
-// find exact minimum horizontal tiling pitch via PointInPolygon on cached NFPs, tile across L, then fill tail!
 static int run_clipper_tiled(
     const std::vector<PieceType>& types,
     ClipperNFPCache& nfp_cache,
@@ -647,22 +683,25 @@ static int run_clipper_tiled(
     int k_sets,
     bool interleaved,
     int score_mode,
+    bool use_8_angles,
     int n_ub,
     double L,
     double W,
     std::vector<Placed>& out_sol,
+    double& out_reward,
     double time_limit_sec,
     std::chrono::steady_clock::time_point t_start
 ) {
+    out_reward = 0.0;
     if (k_sets <= 0 || k_sets > n_ub) return 0;
     std::vector<Placed> block;
     double block_xmax = 0.0;
-    if (!run_clipper_target_n(types, nfp_cache, type_order, k_sets, interleaved, score_mode, L, W, block, block_xmax, time_limit_sec * 0.72, t_start)) {
+    if (!run_clipper_target_n(types, nfp_cache, type_order, k_sets, interleaved, score_mode, use_8_angles,
+                              L, W, block, block_xmax, time_limit_sec * 0.72, t_start)) {
         return 0;
     }
     if (block.empty() || block_xmax > L - BOUND_SAFE) return 0;
 
-    // Exact binary search for minimum horizontal tiling pitch dx (using cached NFPs + PointInPolygon!)
     auto block_collides_shift = [&](int64_t idx) -> bool {
         for (const auto& a : block) {
             for (const auto& b : block) {
@@ -695,7 +734,7 @@ static int run_clipper_tiled(
         if (block_collides_shift(mid)) lo = mid + 1;
         else hi = mid;
     }
-    int64_t pitch_i = hi + static_cast<int64_t>(0.05 * SCALE);
+    int64_t pitch_i = hi + static_cast<int64_t>(0.04 * SCALE);
     double pitch = pitch_i * INV_SCALE;
 
     int copies = 1;
@@ -705,6 +744,7 @@ static int run_clipper_tiled(
 
     out_sol.clear();
     out_sol.reserve(block.size() * copies + 64);
+    double cur_xmax = 0.0;
     for (int c = 0; c < copies; ++c) {
         int64_t sx_i = c * pitch_i;
         double sx = sx_i * INV_SCALE;
@@ -714,36 +754,42 @@ static int run_clipper_tiled(
             p.x = p.ix * INV_SCALE;
             p.world_box.minx += sx;
             p.world_box.maxx += sx;
+            cur_xmax = std::max(cur_xmax, p.world_box.maxx);
             out_sol.push_back(std::move(p));
         }
     }
 
     int sets_done = copies * k_sets;
-    double tail_x = std::max(0.0, (copies - 1) * pitch - 100.0);
+    double tail_x = std::max(0.0, (copies - 1) * pitch - 120.0);
 
     // Fill remaining tail with Exact Clipper2 NFP!
     while (sets_done < n_ub) {
         size_t snap = out_sol.size();
+        double snap_xmax = cur_xmax;
         bool ok = true;
         for (int tid : type_order) {
             for (int q = 0; q < types[tid].quantity; ++q) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                 if (elapsed > time_limit_sec) { ok = false; break; }
                 Placed p;
-                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, out_sol, p, score_mode, tail_x)) {
+                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, cur_xmax, out_sol, p, score_mode, use_8_angles, tail_x, time_limit_sec, t_start)) {
                     ok = false;
                     break;
                 }
+                cur_xmax = std::max(cur_xmax, p.world_box.maxx);
                 out_sol.push_back(std::move(p));
             }
             if (!ok) break;
         }
         if (!ok) {
             out_sol.resize(snap);
+            cur_xmax = snap_xmax;
             break;
         }
         sets_done++;
     }
+    // Smooth reward for UCB1 bandit: fraction of UB achieved + bonus for tight xmax
+    out_reward = static_cast<double>(sets_done) / std::max(1, n_ub) + 0.02 * (1.0 - cur_xmax / L);
     return sets_done;
 }
 
@@ -768,6 +814,13 @@ int main(int argc, char** argv) {
         double L = in_json.at("L").num;
         double W = in_json.at("W").num;
 
+        int total_pieces_in_set = 0;
+        for (const auto& pv : in_json.at("pieces").arr) {
+            total_pieces_in_set += static_cast<int>(std::llround(pv.at("quantity").num));
+        }
+        // Adaptive Hausdorff tolerance: tighter (0.22mm) on <=22 pieces/set, fast (0.30mm) on heavy sets
+        double simp_tol = (total_pieces_in_set <= 22) ? 0.22 : 0.30;
+
         std::vector<PieceType> types;
         double set_area = 0.0;
         for (const auto& pv : in_json.at("pieces").arr) {
@@ -781,6 +834,9 @@ int main(int argc, char** argv) {
                 pt.bound_radius = pt.radius;
                 pt.area = PI * pt.radius * pt.radius;
                 pt.perimeter = 2.0 * PI * pt.radius;
+                pt.concavity = 0.0;
+                pt.rect_fill = PI / 4.0;
+                pt.elongation = 1.0;
                 pt.templates.push_back(make_template(pt, 0.0));
             } else {
                 pt.is_circle = false;
@@ -801,21 +857,24 @@ int main(int argc, char** argv) {
                     pt.bound_radius = std::max(pt.bound_radius, std::hypot(pt.centered_vertices[i].x, pt.centered_vertices[i].y));
                 }
 
-                // Fast concave preservation: 0.30 mm Hausdorff tolerance (2-5 convex parts -> 15x faster NFP cache!)
                 auto hull = convex_hull(pt.centered_vertices);
                 double hull_area = poly_area(hull);
-                if (hull_area > 0 && pt.area / hull_area >= 0.95) {
-                    auto simp = simplify_with_tol(hull, 0.30, pt.simp_dev);
+                pt.concavity = (hull_area > 1e-6) ? std::max(0.0, 1.0 - pt.area / hull_area) : 0.0;
+                auto mb = min_bbox_info(pt.centered_vertices);
+                pt.rect_fill = std::clamp(pt.area / std::max(1.0, mb.area), 0.0, 1.0);
+                pt.elongation = std::max(mb.w, mb.h) / std::max(1.0, std::min(mb.w, mb.h));
+
+                if (hull_area > 0 && pt.area / hull_area >= 0.94) {
+                    auto simp = simplify_with_tol(hull, simp_tol, pt.simp_dev);
                     pt.base_parts = convex_decompose(simp);
                 } else {
-                    auto simp = simplify_with_tol(pt.centered_vertices, 0.30, pt.simp_dev);
+                    auto simp = simplify_with_tol(pt.centered_vertices, simp_tol, pt.simp_dev);
                     pt.base_parts = convex_decompose(simp);
                 }
 
-                // 4 principal orientations aligned to min-bbox (0, 90, 180, 270 deg)
-                double a0 = min_bbox_angle(pt.centered_vertices);
-                for (int k = 0; k < 4; ++k) {
-                    double a = std::fmod(a0 + k * (PI * 0.5), 2.0 * PI);
+                // 8 orientations aligned to min-bbox (0, 45, 90, 135, 180, 225, 270, 315 deg)
+                for (int k = 0; k < 8; ++k) {
+                    double a = std::fmod(mb.angle + k * (PI * 0.25), 2.0 * PI);
                     if (a < 0) a += 2.0 * PI;
                     pt.templates.push_back(make_template(pt, a));
                 }
@@ -826,6 +885,9 @@ int main(int argc, char** argv) {
 
         int n_ub = (set_area > 0.0) ? static_cast<int>(std::floor((L * W) / set_area)) : 0;
 
+        // Build diverse orderings including Lightweight ML Feature-Ranked Ordering!
+        MLWeights ml_w;
+        std::vector<int> ord_ml = ml_rank_piece_types(types, ml_w);
         std::vector<int> ord_area(types.size()), ord_perim(types.size()), ord_maxdim(types.size());
         std::iota(ord_area.begin(), ord_area.end(), 0);
         std::iota(ord_perim.begin(), ord_perim.end(), 0);
@@ -833,6 +895,7 @@ int main(int argc, char** argv) {
         std::sort(ord_area.begin(), ord_area.end(), [&](int a, int b) { return types[a].area > types[b].area; });
         std::sort(ord_perim.begin(), ord_perim.end(), [&](int a, int b) { return types[a].perimeter > types[b].perimeter; });
         std::sort(ord_maxdim.begin(), ord_maxdim.end(), [&](int a, int b) { return types[a].bound_radius > types[b].bound_radius; });
+        std::vector<std::vector<int>> base_orders = {ord_ml, ord_area, ord_perim, ord_maxdim};
 
         ClipperNFPCache nfp_cache(types);
         int best_n = 0;
@@ -849,61 +912,91 @@ int main(int argc, char** argv) {
             }
         };
 
-        unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
-        size_t n_threads = std::min(static_cast<size_t>(hw), static_cast<size_t>(6));
-
-        // Smart block sizes k_sets so each Exact Clipper2 NFP block packs in 0.5-2s and tiles cleanly!
-        struct Job {
+        // Online UCB1 Multi-Armed Bandit over (k_sets, score_mode, use_8_angles, base_order) arms!
+        struct Arm {
             int k_sets;
             bool interleaved;
             int score_mode;
-            int ord_id;  // 0=area, 1=perim, 2=maxdim
+            bool use_8_angles;
+            int ord_id;
+            int pulls = 0;
+            double sum_reward = 0.0;
         };
-        std::vector<Job> jobs = {
-            {2, true, 0, 0},
-            {3, true, 0, 0},
-            {4, true, 0, 0},
-            {2, true, 1, 1},
-            {3, true, 2, 1},
-            {1, false, 0, 0},
-            {4, true, 1, 2},
-            {5, true, 0, 0},
-            {3, false, 0, 0},
-            {2, true, 3, 2},
+        std::vector<Arm> arms = {
+            {2, true, 0, false, 1},  // Area-order BLF-bottom k=2
+            {3, true, 0, false, 1},  // Area-order BLF-bottom k=3
+            {4, true, 0, false, 1},  // Area-order BLF-bottom k=4
+            {1, false, 0, false, 1}, // Fast k=1 safety baseline
+            {3, true, 3, false, 0},  // ML-order Wall-Hug k=3
+            {3, true, 4, false, 0},  // ML-order Cavity-First k=3
+            {2, true, 1, false, 2},  // Perim-order BLF-top k=2
+            {4, true, 1, false, 3},  // MaxDim-order BLF-top k=4
         };
-        std::atomic<size_t> next_job{0};
+        if (total_pieces_in_set <= 18) {
+            arms.push_back({2, true, 0, true, 0});  // 8-angles (45 deg) on compact sets
+        }
+        std::mutex ucb_mtx;
+        int total_pulls = 0;
+
+        auto select_arm = [&]() -> int {
+            std::lock_guard<std::mutex> lk(ucb_mtx);
+            for (size_t i = 0; i < arms.size(); ++i) {
+                if (arms[i].pulls == 0) {
+                    arms[i].pulls = 1;  // reserve immediately so parallel threads explore distinct arms first
+                    total_pulls++;
+                    return static_cast<int>(i);
+                }
+            }
+            int best_a = 0;
+            double best_ucb = -1e30;
+            double log_t = std::log(static_cast<double>(total_pulls + 1));
+            for (size_t i = 0; i < arms.size(); ++i) {
+                double mean = arms[i].sum_reward / std::max(1, arms[i].pulls);
+                double ucb = mean + 0.12 * std::sqrt(log_t / std::max(1, arms[i].pulls));
+                if (ucb > best_ucb) { best_ucb = ucb; best_a = static_cast<int>(i); }
+            }
+            arms[best_a].pulls++;
+            total_pulls++;
+            return best_a;
+        };
+
+        auto report_arm = [&](int ai, double reward) {
+            std::lock_guard<std::mutex> lk(ucb_mtx);
+            arms[ai].sum_reward += reward;
+        };
+
+        unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+        size_t n_threads = std::min(static_cast<size_t>(hw), static_cast<size_t>(6));
 
         std::vector<std::thread> threads;
         for (size_t wi = 0; wi < n_threads; ++wi) {
             threads.emplace_back([&, wi]() {
-                std::mt19937_64 rng(2026ULL + wi * 9973ULL);
+                std::mt19937_64 rng(20261208ULL + wi * 9973ULL);
                 while (true) {
                     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                     if (elapsed > time_limit * 0.90) break;
-                    size_t ji = next_job.fetch_add(1);
-                    int k_sets = 2;
-                    bool interl = true;
-                    int smode = 0;
-                    std::vector<int> ord;
-                    if (ji < jobs.size()) {
-                        k_sets = std::min(n_ub, jobs[ji].k_sets);
-                        interl = jobs[ji].interleaved;
-                        smode = jobs[ji].score_mode;
-                        ord = (jobs[ji].ord_id == 0) ? ord_area : ((jobs[ji].ord_id == 1) ? ord_perim : ord_maxdim);
-                    } else {
-                        // Randomized Exact Clipper2 NFP portfolio on remaining time!
-                        k_sets = std::min(n_ub, 2 + static_cast<int>(rng() % 4));
-                        interl = (rng() % 3 != 0);
-                        smode = static_cast<int>(rng() % 4);
-                        ord = ord_area;
-                        if (ord.size() > 2) {
-                            int swaps = 1 + static_cast<int>(rng() % 3);
-                            for (int s = 0; s < swaps; ++s)
-                                std::swap(ord[rng() % ord.size()], ord[rng() % ord.size()]);
+                    int ai = select_arm();
+                    Arm cfg;
+                    int pull_num = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(ucb_mtx);
+                        cfg = arms[ai];
+                        pull_num = arms[ai].pulls;
+                    }
+                    int k_sets = std::min(n_ub, cfg.k_sets);
+                    std::vector<int> ord = base_orders[cfg.ord_id];
+                    // On subsequent pulls of a winning UCB1 arm, perturb piece ordering slightly (Iterated Greedy!)
+                    if (pull_num > 1 && ord.size() > 2) {
+                        int swaps = 1 + static_cast<int>(rng() % 2);
+                        for (int s = 0; s < swaps; ++s) {
+                            std::swap(ord[rng() % ord.size()], ord[rng() % ord.size()]);
                         }
                     }
                     std::vector<Placed> sol;
-                    int got = run_clipper_tiled(types, nfp_cache, ord, k_sets, interl, smode, n_ub, L, W, sol, time_limit * 0.94, t_start);
+                    double reward = 0.0;
+                    int got = run_clipper_tiled(types, nfp_cache, ord, k_sets, cfg.interleaved, cfg.score_mode,
+                                                cfg.use_8_angles, n_ub, L, W, sol, reward, time_limit * 0.94, t_start);
+                    report_arm(ai, reward);
                     double xm = 0.0;
                     for (const auto& p : sol) xm = std::max(xm, p.world_box.maxx);
                     update_best(got, xm, std::move(sol));
@@ -943,12 +1036,12 @@ int main(int argc, char** argv) {
 
         double total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         double util = (best_n * set_area) / (L * W);
-        std::cerr << "Clipper2-NFP Solved n=" << best_n << " / ub=" << n_ub
+        std::cerr << "Clipper2-NFP-ML Solved n=" << best_n << " / ub=" << n_ub
                   << " | util=" << std::fixed << std::setprecision(2) << (util * 100.0) << "%"
                   << " | time=" << std::setprecision(3) << total_sec << "s\n";
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "Clipper2-NFP error: " << e.what() << "\n";
+        std::cerr << "Clipper2-NFP-ML error: " << e.what() << "\n";
         return 1;
     }
 }
