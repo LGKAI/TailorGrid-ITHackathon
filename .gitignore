@@ -1,5 +1,7 @@
-# Local completed registration form
+# Local completed registration form (keep legacy path ignored for existing clones)
 /docs/01 - Hồ sơ đăng ký IT Hackathon - Cơm Gà.docx
+/docs/team/*
+!/docs/team/README.md
 
 # Python virtual environment & caches
 .venv/
@@ -27,3 +29,6 @@ solver/*.out
 *.exe
 *.o
 *.obj
+
+# Generated solutions, previews and benchmark logs
+/outputs/

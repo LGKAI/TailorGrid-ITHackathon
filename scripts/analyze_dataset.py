@@ -232,8 +232,8 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=REPO_ROOT / "docs" / "dataset-analysis.md",
-        help="Output Markdown report path (default: docs/dataset-analysis.md)",
+        default=REPO_ROOT / "docs" / "reports" / "dataset-analysis.md",
+        help="Output Markdown report path (default: docs/reports/dataset-analysis.md)",
     )
     args = parser.parse_args()
     analyze_dataset(args.data_dir, args.output)

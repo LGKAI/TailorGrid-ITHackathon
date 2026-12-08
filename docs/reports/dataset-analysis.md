@@ -1,6 +1,6 @@
 # Phân tích Bộ dữ liệu Huấn luyện IT Hackathon 2026
 
-Nguồn dữ liệu: `data/train` (1000 file JSON).
+Nguồn dữ liệu: `data\train` (1000 file JSON).
 
 ## 1. Tổng quan & Kiểm tra tính hợp lệ dữ liệu đầu vào
 - Tổng số file: 1000

@@ -1,4 +1,4 @@
-#include "mini_json.hpp"
+#include "../common/mini_json.hpp"
 
 #include <algorithm>
 #include <cmath>
