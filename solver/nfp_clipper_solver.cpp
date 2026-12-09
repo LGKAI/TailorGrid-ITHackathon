@@ -1220,11 +1220,12 @@ static int compact_and_refill_nfp(
     cur_xmax = 0.0;
     for (const auto& p : sol) cur_xmax = std::max(cur_xmax, p.world_box.maxx);
 
-    // Attempt to pack additional complete sets into the freed right-hand space!
+    // Attempt to pack additional complete sets using FULL-FABRIC BACKFILL (tail_x = 0.0)
+    // so smaller/slender pieces of set n+1 can slip into any cavity across [0, L]!
     int sets_done = cur_n;
-    double tail_x = std::max(0.0, cur_xmax - 650.0);
+    double refill_deadline = time_limit_sec * 0.97;
     while (sets_done < n_ub) {
-        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec * 0.98) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > refill_deadline) {
             break;
         }
         size_t snap = sol.size();
@@ -1232,12 +1233,12 @@ static int compact_and_refill_nfp(
         bool ok = true;
         for (int tid : type_order) {
             for (int q = 0; q < types[tid].quantity; ++q) {
-                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec * 0.98) {
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > refill_deadline) {
                     ok = false;
                     break;
                 }
                 Placed p;
-                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, cur_xmax, sol, p, 4, false, tail_x, time_limit_sec * 0.98, t_start)) {
+                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, cur_xmax, sol, p, 4, false, 0.0, refill_deadline, t_start)) {
                     ok = false;
                     break;
                 }
@@ -1415,6 +1416,10 @@ int main(int argc, char** argv) {
             {2, true, 1, false, 2},  // Perim-order BLF-top k=2
             {4, true, 1, false, 3},  // MaxDim-order BLF-top k=4
         };
+        if (total_pieces_in_set <= 16 && n_ub >= 6) {
+            arms.push_back({5, true, 0, false, 0});  // Large periodic tile k=5 for compact sets (e.g., set_000700)
+            arms.push_back({6, true, 4, false, 1});  // Large periodic tile k=6 Cavity-First
+        }
         if (total_pieces_in_set <= 28) {
             arms.push_back({2, true, 0, true, 0});  // 8-angle edge-aligned ML-order BLF-bottom
             arms.push_back({3, true, 4, true, 0});  // 8-angle edge-aligned ML-order Cavity-First
@@ -1500,7 +1505,7 @@ int main(int argc, char** argv) {
         }
         for (auto& th : threads) th.join();
 
-        // Final polish: Exact-NFP Left Compaction + Tail Refill on best_sol (uses warm NFP cache!)
+        // Polish Stage A: Exact-NFP Left Compaction + Full-Fabric Backfill on best_sol (uses warm NFP cache!)
         if (best_n > 0 && best_n < n_ub) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed < time_limit * 0.95) {
@@ -1517,23 +1522,36 @@ int main(int argc, char** argv) {
         bool use_gls = (gls_res.best_n > best_n) ||
                        (gls_res.best_n == best_n && gls_res.best_n > 0 && gls_res.best_xmax < best_xmax);
 
-        // Warm-Start NFP -> Stage-2 Global GLS Compaction: if NFP/MaxRects beat GLS and time remains,
-        // feed best_sol into GLS to try squeezing best_n + 1 sets via continuous 24-angle overlap minimization!
-        if (!use_gls && best_n > 0 && best_n < n_ub && !gls_res.types.empty()) {
+        // Polish Stage B (0.89 -> 0.98): Dedicated Warm-Start Stage-2 Global GLS Compaction on ALL threads
+        // to squeeze +1 extra set into tight layouts (e.g., set_000700 / 800 / 900)!
+        if (!gls_res.types.empty()) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-            if (elapsed < time_limit * 0.94) {
+            int cur_top_n = use_gls ? gls_res.best_n : best_n;
+            if (cur_top_n > 0 && cur_top_n < n_ub && elapsed < time_limit * 0.94) {
                 std::vector<gls_engine::ExtPlacement> ext;
-                ext.reserve(best_sol.size());
-                for (const auto& pl : best_sol) {
-                    const auto& pt = types[pl.type_idx];
-                    double th = pt.is_circle ? 0.0 : pt.templates[pl.tmpl_idx].theta;
-                    ext.push_back({pl.type_idx, pl.x, pl.y, th});
-                }
-                if (gls_engine::warm_start_push_more(gls_res, ext, best_n, best_xmax, L, W, time_limit, total_threads, t_start)) {
-                    use_gls = true;
-                    best_n = gls_res.best_n;
-                    best_xmax = gls_res.best_xmax;
-                    source_of_best = "nfp_warm_gls";
+                if (use_gls) {
+                    ext.reserve(gls_res.best_sol.size());
+                    for (const auto& pl : gls_res.best_sol) {
+                        ext.push_back({pl.type_idx, pl.x, pl.y, pl.theta});
+                    }
+                    if (gls_engine::warm_start_push_more(gls_res, ext, gls_res.best_n, gls_res.best_xmax, L, W, time_limit, total_threads, t_start)) {
+                        best_n = gls_res.best_n;
+                        best_xmax = gls_res.best_xmax;
+                        source_of_best = "gls_stage2_push";
+                    }
+                } else {
+                    ext.reserve(best_sol.size());
+                    for (const auto& pl : best_sol) {
+                        const auto& pt = types[pl.type_idx];
+                        double th = pt.is_circle ? 0.0 : pt.templates[pl.tmpl_idx].theta;
+                        ext.push_back({pl.type_idx, pl.x, pl.y, th});
+                    }
+                    if (gls_engine::warm_start_push_more(gls_res, ext, best_n, best_xmax, L, W, time_limit, total_threads, t_start)) {
+                        use_gls = true;
+                        best_n = gls_res.best_n;
+                        best_xmax = gls_res.best_xmax;
+                        source_of_best = "nfp_warm_gls";
+                    }
                 }
             }
         }
@@ -1541,7 +1559,7 @@ int main(int argc, char** argv) {
         if (use_gls) {
             best_n = gls_res.best_n;
             best_xmax = gls_res.best_xmax;
-            if (source_of_best != "nfp_warm_gls") source_of_best = "gls";
+            if (source_of_best != "nfp_warm_gls" && source_of_best != "gls_stage2_push") source_of_best = "gls";
             gls_engine::write_solution_json(argv[2], gls_res);
         } else {
             // Output JSON with 10 decimal digits
