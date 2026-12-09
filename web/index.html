@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TailorGrid — 2D Fabric Nesting & SVG Marker Viewer</title>
+  <style>
+    :root { --bg:#0b1220; --panel:#111a2e; --border:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --err:#ef4444; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+    header { padding:14px 22px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; background:var(--panel); }
+    header h1 { margin:0; font-size:18px; letter-spacing:0.3px; }
+    header span { color:var(--muted); font-size:13px; }
+    main { max-width:1320px; margin:0 auto; padding:18px; display:grid; gap:16px; }
+    .controls { display:flex; flex-wrap:wrap; gap:12px; align-items:end; background:var(--panel); padding:14px; border:1px solid var(--border); border-radius:10px; }
+    .field { display:flex; flex-direction:column; gap:5px; }
+    label { font-size:12px; color:var(--muted); }
+    select, input[type=number], input[type=file] { background:#0f172a; color:var(--text); border:1px solid #334155; border-radius:6px; padding:7px 10px; font-size:13px; }
+    button { background:var(--accent); color:#04121f; border:none; border-radius:6px; padding:8px 16px; font-weight:600; cursor:pointer; font-size:13px; }
+    button.secondary { background:#1e293b; color:var(--text); }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(165px, 1fr)); gap:12px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }
+    .card .k { font-size:12px; color:var(--muted); }
+    .card .v { font-size:20px; font-weight:700; margin-top:4px; }
+    .ok { color:var(--ok); } .err { color:var(--err); }
+    .viewer { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; overflow:auto; }
+    svg { width:100%; height:auto; display:block; background:#f8fafc; border-radius:6px; }
+    .log { font-family: ui-monospace, Consolas, monospace; font-size:12px; color:var(--muted); background:#090f1c; padding:10px 12px; border-radius:8px; border:1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>TailorGrid — 2D Marker Making Studio</h1>
+    <span>IT Hackathon 2026 • Parallel Portfolio (Exact-NFP + 24-Angle GLS + MaxRects)</span>
+  </header>
+  <main>
+    <div class="controls">
+      <div class="field">
+        <label>Bộ dữ liệu mẫu (data/train)</label>
+        <select id="sampleSelect"></select>
+      </div>
+      <div class="field">
+        <label>Hoặc tải lên file JSON</label>
+        <input id="fileInput" type="file" accept=".json" />
+      </div>
+      <div class="field">
+        <label>Ngân sách (giây)</label>
+        <input id="budgetInput" type="number" value="10" min="1" max="115" step="1" style="width:90px" />
+      </div>
+      <button id="solveBtn">Chạy Solver</button>
+      <button id="dlJsonBtn" class="secondary" disabled>Tải JSON</button>
+      <button id="dlSvgBtn" class="secondary" disabled>Tải SVG</button>
+    </div>
+
+    <div class="kpis">
+      <div class="card"><div class="k">Trạng thái Checker</div><div id="kpiValid" class="v">—</div></div>
+      <div class="card"><div class="k">Số bộ hoàn chỉnh (n)</div><div id="kpiN" class="v">—</div></div>
+      <div class="card"><div class="k">Hiệu suất vải (Util)</div><div id="kpiUtil" class="v">—</div></div>
+      <div class="card"><div class="k">Vải thừa (WA)</div><div id="kpiWa" class="v">—</div></div>
+      <div class="card"><div class="k">Khe nhỏ nhất (MinGap)</div><div id="kpiGap" class="v">—</div></div>
+      <div class="card"><div class="k">Thời gian chạy</div><div id="kpiTime" class="v">—</div></div>
+    </div>
+
+    <div class="viewer">
+      <div id="svgHost"><p style="color:#94a3b8;text-align:center;padding:40px 0;">Chọn bộ dữ liệu và bấm <b>Chạy Solver</b> để xem sơ đồ cắt vải 6000 × 1500 mm.</p></div>
+    </div>
+
+    <div id="logBox" class="log">Sẵn sàng.</div>
+  </main>
+
+  <script>
+    const COLORS = ["#3b82f6","#ef4444","#10b981","#f59e0b","#8b5cf6","#ec4899","#06b6d4","#84cc16","#f97316","#6366f1","#14b8a6","#e11d48","#0ea5e9","#a855f7","#22c55e","#eab308"];
+    let uploadedJson = null, lastOutput = null, lastSvg = "";
+
+    async function loadSamples() {
+      const res = await fetch("/api/samples");
+      const data = await res.json();
+      const sel = document.getElementById("sampleSelect");
+      sel.innerHTML = data.samples.map(s => `<option value="${s}">${s}</option>`).join("");
+    }
+
+    document.getElementById("fileInput").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) { uploadedJson = null; return; }
+      uploadedJson = JSON.parse(await f.text());
+    });
+
+    function renderSvg(din, dout) {
+      const L = din.L, W = din.W;
+      const radii = Object.fromEntries(din.pieces.map(p => [p.id, p.radius || 0]));
+      const pidColor = Object.fromEntries(din.pieces.map((p, i) => [p.id, COLORS[i % COLORS.length]]));
+      const parts = [
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20 -20 ${L + 40} ${W + 40}">`,
+        `<rect x="0" y="0" width="${L}" height="${W}" fill="#f8fafc" stroke="#0f172a" stroke-width="4"/>`
+      ];
+      for (const pl of (dout.placements || [])) {
+        const col = pidColor[pl.piece_id] || "#64748b";
+        const title = `<title>Set #${pl.set_id} | Piece: ${pl.piece_id}</title>`;
+        if (pl.center) {
+          const [cx, cy] = pl.center;
+          parts.push(`<circle cx="${cx.toFixed(3)}" cy="${(W - cy).toFixed(3)}" r="${radii[pl.piece_id]}" fill="${col}" fill-opacity="0.68" stroke="#0f172a" stroke-width="1">${title}</circle>`);
+        } else {
+          const pts = pl.vertices.map(([x, y]) => `${x.toFixed(3)},${(W - y).toFixed(3)}`).join(" ");
+          parts.push(`<polygon points="${pts}" fill="${col}" fill-opacity="0.68" stroke="#0f172a" stroke-width="1">${title}</polygon>`);
+        }
+      }
+      parts.push("</svg>");
+      return parts.join("\n");
+    }
+
+    document.getElementById("solveBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("solveBtn");
+      const logBox = document.getElementById("logBox");
+      btn.disabled = true;
+      logBox.textContent = "Đang chạy solver C++17 và kiểm tra hình học...";
+      try {
+        const payload = {
+          sample: document.getElementById("sampleSelect").value,
+          time_limit: Number(document.getElementById("budgetInput").value || 10),
+        };
+        if (uploadedJson) payload.input_json = uploadedJson;
+        const res = await fetch("/api/solve", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Solve failed");
+
+        const chk = data.checker;
+        document.getElementById("kpiValid").innerHTML = chk.valid ? '<span class="ok">VALID ✓</span>' : '<span class="err">INVALID ✗</span>';
+        document.getElementById("kpiN").textContent = chk.n;
+        document.getElementById("kpiUtil").textContent = (chk.utilization * 100).toFixed(2) + "%";
+        document.getElementById("kpiWa").textContent = Math.round(chk.waste_area).toLocaleString() + " mm²";
+        document.getElementById("kpiGap").textContent = chk.min_gap >= 0 ? chk.min_gap.toFixed(4) + " mm" : "—";
+        document.getElementById("kpiTime").textContent = data.elapsed_s + "s";
+
+        lastOutput = data.output;
+        lastSvg = renderSvg(data.input, data.output);
+        document.getElementById("svgHost").innerHTML = lastSvg;
+        document.getElementById("dlJsonBtn").disabled = false;
+        document.getElementById("dlSvgBtn").disabled = false;
+        logBox.textContent = data.solver_log || "Hoàn tất.";
+      } catch (err) {
+        logBox.textContent = "Lỗi: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    function downloadText(name, text, mime) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+      a.download = name;
+      a.click();
+    }
+    document.getElementById("dlJsonBtn").onclick = () => downloadText("placements.json", JSON.stringify(lastOutput, null, 2), "application/json");
+    document.getElementById("dlSvgBtn").onclick = () => downloadText("layout.svg", lastSvg, "image/svg+xml");
+
+    loadSamples();
+  </script>
+</body>
+</html>

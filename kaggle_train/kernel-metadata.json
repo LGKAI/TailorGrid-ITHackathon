@@ -1,0 +1,15 @@
+{
+  "id": "kin12b1tnt1/tailorgrid-train-ml-weights",
+  "title": "TailorGrid Train MLWeights Offline",
+  "code_file": "train_ml_weights.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

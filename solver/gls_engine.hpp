@@ -2158,6 +2158,135 @@ inline SolveResult solve_from_json(
     return res;
 }
 
+struct ExtPlacement {
+    int type_idx = 0;
+    double x = 0.0;
+    double y = 0.0;
+    double theta = 0.0;
+};
+
+// Warm-Start Stage-2 Global GLS Compaction directly from an external valid solution (e.g., Exact-NFP!)
+// Reuses res.types already built by solve_from_json to avoid rebuilding templates.
+inline bool warm_start_push_more(
+    SolveResult& res,
+    const std::vector<ExtPlacement>& ext_sol,
+    int ext_n,
+    double ext_xmax,
+    double L,
+    double W,
+    double time_limit,
+    size_t max_threads,
+    std::chrono::steady_clock::time_point t_start
+) {
+    if (res.types.empty() || ext_sol.empty() || ext_n <= 0 || ext_n >= res.n_ub) return false;
+    auto& types = res.types;
+
+    std::vector<int> type_order_area(types.size());
+    std::iota(type_order_area.begin(), type_order_area.end(), 0);
+    std::sort(type_order_area.begin(), type_order_area.end(), [&](int a, int b) {
+        return types[a].area > types[b].area;
+    });
+    std::vector<int> one_set_order;
+    for (int tid : type_order_area) {
+        for (int q = 0; q < types[tid].quantity; ++q) one_set_order.push_back(tid);
+    }
+
+    // Convert external placements into gls_engine::Placed using exact angles
+    std::vector<Placed> cur_sol;
+    cur_sol.reserve(ext_sol.size());
+    for (const auto& ep : ext_sol) {
+        const auto& pt = types[ep.type_idx];
+        Placed p;
+        p.type_idx = ep.type_idx;
+        p.x = ep.x;
+        p.y = ep.y;
+        p.theta = ep.theta;
+        if (pt.is_circle) {
+            p.tmpl_idx = 0;
+            p.theta = 0.0;
+        } else {
+            int match_ti = -1;
+            for (size_t ti = 0; ti < pt.templates.size(); ++ti) {
+                double diff = std::abs(std::fmod(ep.theta - pt.templates[ti].theta + 3.0 * PI, 2.0 * PI) - PI);
+                if (diff < 1e-6) { match_ti = static_cast<int>(ti); break; }
+            }
+            if (match_ti >= 0) {
+                p.tmpl_idx = match_ti;
+            } else {
+                p.tmpl_idx = -1;
+                p.custom_tmpl = make_template(pt, ep.theta);
+            }
+        }
+        const auto& rt = get_tmpl(types, p);
+        p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x,
+                       rt.box.miny + p.y, rt.box.maxy + p.y};
+        cur_sol.push_back(std::move(p));
+    }
+
+    int cur_n = ext_n;
+    double cur_xmax = ext_xmax;
+    bool improved = false;
+
+    while (cur_n < res.n_ub) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (elapsed > time_limit * 0.94) break;
+
+        int target_n = cur_n + 1;
+        std::vector<Placed> cand;
+        double xmax = 0.0;
+        if (!append_one_set_overflow(types, one_set_order, cur_sol, L, W, cand, xmax,
+                                     std::min(time_limit * 0.95, elapsed + 0.8), t_start)) {
+            break;
+        }
+        if (xmax <= L + 1e-9) {
+            cur_n = target_n;
+            cur_xmax = xmax;
+            cur_sol = std::move(cand);
+            improved = true;
+            continue;
+        }
+        if (xmax <= L * 1.18) {
+            double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            double gls_deadline = std::min(time_limit * 0.98, now_el + std::max(0.6, (time_limit - now_el) * 0.85));
+            std::atomic<bool> found_flag{false};
+            std::vector<Placed> win_sol;
+            std::mutex win_mtx;
+            size_t g_threads = std::min<size_t>(std::max<size_t>(1, max_threads), 4);
+            std::vector<std::thread> gts;
+            for (size_t gi = 0; gi < g_threads; ++gi) {
+                gts.emplace_back([&, gi]() {
+                    std::vector<Placed> local = cand;
+                    if (global_gls_compact(types, local, L, W, xmax, gls_deadline, t_start,
+                                           77701ULL + gi * 7919ULL + target_n * 131ULL, found_flag)) {
+                        if (!found_flag.exchange(true)) {
+                            std::lock_guard<std::mutex> lk(win_mtx);
+                            win_sol = std::move(local);
+                        }
+                    }
+                });
+            }
+            for (auto& th : gts) th.join();
+            if (found_flag.load()) {
+                double wxm = 0.0;
+                for (const auto& p : win_sol) wxm = std::max(wxm, p.world_box.maxx);
+                cur_n = target_n;
+                cur_xmax = wxm;
+                cur_sol = std::move(win_sol);
+                improved = true;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if (improved) {
+        res.best_n = cur_n;
+        res.best_xmax = cur_xmax;
+        res.best_sol = std::move(cur_sol);
+    }
+    return improved;
+}
+
 inline void write_solution_json(const std::string& path, const SolveResult& res) {
     std::vector<int> type_seen(res.types.size(), 0);
     std::ofstream out(path);

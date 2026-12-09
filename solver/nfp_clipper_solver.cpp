@@ -389,6 +389,48 @@ struct MLWeights {
     double w_radius = 0.25;
 };
 
+static bool load_ml_weights(const std::string& path, MLWeights& mw) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    try {
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        auto j = mjson::parse(ss.str());
+        if (j.has("w_area")) mw.w_area = j.at("w_area").num;
+        if (j.has("w_perim")) mw.w_perim = j.at("w_perim").num;
+        if (j.has("w_concavity")) mw.w_concavity = j.at("w_concavity").num;
+        if (j.has("w_irregular")) mw.w_irregular = j.at("w_irregular").num;
+        if (j.has("w_elong")) mw.w_elong = j.at("w_elong").num;
+        if (j.has("w_qty")) mw.w_qty = j.at("w_qty").num;
+        if (j.has("w_radius")) mw.w_radius = j.at("w_radius").num;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Compute dominant edge-aligned angle distinct from Min-BBox angle (for concave interlocking!)
+static double dominant_edge_angle(const std::vector<Pt>& pts, double mb_angle) {
+    double best_len2 = -1.0;
+    double best_ang = mb_angle + PI * 0.25;
+    size_t n = pts.size();
+    for (size_t i = 0; i < n; ++i) {
+        Pt e = pts[(i + 1) % n] - pts[i];
+        double l2 = dot(e, e);
+        if (l2 <= best_len2) continue;
+        double ang = -std::atan2(e.y, e.x);
+        // Check angular distance from mb_angle modulo 90 deg (must be > 10 deg distinct!)
+        double diff = std::fmod(std::abs(ang - mb_angle), PI * 0.5);
+        diff = std::min(diff, PI * 0.5 - diff);
+        if (diff > (10.0 * PI / 180.0)) {
+            best_len2 = l2;
+            best_ang = ang;
+        }
+    }
+    double a = std::fmod(best_ang, 2.0 * PI);
+    return (a < 0) ? (a + 2.0 * PI) : a;
+}
+
 static std::vector<int> ml_rank_piece_types(const std::vector<PieceType>& types, const MLWeights& mw) {
     double max_a = 1.0, max_p = 1.0, max_r = 1.0;
     int tot_q = 1;
@@ -839,7 +881,7 @@ static int run_clipper_tiled(
         if (block_collides_shift(mid)) lo = mid + 1;
         else hi = mid;
     }
-    int64_t pitch_i = hi + static_cast<int64_t>(0.04 * SCALE);
+    int64_t pitch_i = hi + static_cast<int64_t>(0.015 * SCALE);
     double pitch = pitch_i * INV_SCALE;
 
     int copies = 1;
@@ -1285,7 +1327,7 @@ int main(int argc, char** argv) {
                 pt.rect_fill = std::clamp(pt.area / std::max(1.0, mb.area), 0.0, 1.0);
                 pt.elongation = std::max(mb.w, mb.h) / std::max(1.0, std::min(mb.w, mb.h));
 
-                if (hull_area > 0 && pt.area / hull_area >= 0.94) {
+                if (hull_area > 0 && pt.area / hull_area >= (pt.orig_vertices.size() <= 32 ? 0.96 : 0.94)) {
                     auto simp = simplify_with_tol(hull, simp_tol, pt.simp_dev);
                     pt.base_parts = convex_decompose(simp);
                 } else {
@@ -1293,9 +1335,12 @@ int main(int argc, char** argv) {
                     pt.base_parts = convex_decompose(simp);
                 }
 
-                // 8 orientations aligned to min-bbox (0, 45, 90, 135, 180, 225, 270, 315 deg)
+                // 8 orientations: even indices {0,2,4,6} = cardinal Min-BBox (0,90,180,270 deg);
+                // odd indices {1,3,5,7} = dominant edge-aligned angles (+0,90,180,270 deg) for concave interlocking!
+                double edge_ang = dominant_edge_angle(pt.centered_vertices, mb.angle);
                 for (int k = 0; k < 8; ++k) {
-                    double a = std::fmod(mb.angle + k * (PI * 0.25), 2.0 * PI);
+                    double base_a = (k % 2 == 0) ? mb.angle : edge_ang;
+                    double a = std::fmod(base_a + (k / 2) * (PI * 0.5), 2.0 * PI);
                     if (a < 0) a += 2.0 * PI;
                     pt.templates.push_back(make_template(pt, a));
                 }
@@ -1308,6 +1353,11 @@ int main(int argc, char** argv) {
 
         // Build diverse orderings including Lightweight ML Feature-Ranked Ordering!
         MLWeights ml_w;
+        if (argc >= 5) {
+            load_ml_weights(argv[4], ml_w);
+        } else {
+            load_ml_weights("solver/ml_weights.json", ml_w);
+        }
         std::vector<int> ord_ml = ml_rank_piece_types(types, ml_w);
         std::vector<int> ord_area(types.size()), ord_perim(types.size()), ord_maxdim(types.size());
         std::iota(ord_area.begin(), ord_area.end(), 0);
@@ -1365,8 +1415,9 @@ int main(int argc, char** argv) {
             {2, true, 1, false, 2},  // Perim-order BLF-top k=2
             {4, true, 1, false, 3},  // MaxDim-order BLF-top k=4
         };
-        if (total_pieces_in_set <= 18) {
-            arms.push_back({2, true, 0, true, 0});  // 8-angles (45 deg) on compact sets
+        if (total_pieces_in_set <= 28) {
+            arms.push_back({2, true, 0, true, 0});  // 8-angle edge-aligned ML-order BLF-bottom
+            arms.push_back({3, true, 4, true, 0});  // 8-angle edge-aligned ML-order Cavity-First
         }
         std::mutex ucb_mtx;
         int total_pulls = 0;
@@ -1465,10 +1516,32 @@ int main(int argc, char** argv) {
 
         bool use_gls = (gls_res.best_n > best_n) ||
                        (gls_res.best_n == best_n && gls_res.best_n > 0 && gls_res.best_xmax < best_xmax);
+
+        // Warm-Start NFP -> Stage-2 Global GLS Compaction: if NFP/MaxRects beat GLS and time remains,
+        // feed best_sol into GLS to try squeezing best_n + 1 sets via continuous 24-angle overlap minimization!
+        if (!use_gls && best_n > 0 && best_n < n_ub && !gls_res.types.empty()) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            if (elapsed < time_limit * 0.94) {
+                std::vector<gls_engine::ExtPlacement> ext;
+                ext.reserve(best_sol.size());
+                for (const auto& pl : best_sol) {
+                    const auto& pt = types[pl.type_idx];
+                    double th = pt.is_circle ? 0.0 : pt.templates[pl.tmpl_idx].theta;
+                    ext.push_back({pl.type_idx, pl.x, pl.y, th});
+                }
+                if (gls_engine::warm_start_push_more(gls_res, ext, best_n, best_xmax, L, W, time_limit, total_threads, t_start)) {
+                    use_gls = true;
+                    best_n = gls_res.best_n;
+                    best_xmax = gls_res.best_xmax;
+                    source_of_best = "nfp_warm_gls";
+                }
+            }
+        }
+
         if (use_gls) {
             best_n = gls_res.best_n;
             best_xmax = gls_res.best_xmax;
-            source_of_best = "gls";
+            if (source_of_best != "nfp_warm_gls") source_of_best = "gls";
             gls_engine::write_solution_json(argv[2], gls_res);
         } else {
             // Output JSON with 10 decimal digits
