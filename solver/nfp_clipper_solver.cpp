@@ -335,11 +335,19 @@ struct PieceType {
     double concavity = 0.0;     // 1 - area/hull_area
     double rect_fill = 1.0;     // area/min_bbox_area
     double elongation = 1.0;    // max(w,h) / min(w,h)
+    // Point-Reflection 180-deg Closure (Kuperberg/Minkowski centrally-symmetric super-tile)
+    bool has_sym_pair = false;
+    double sym_pair_angle = 0.0;      // optimal Rotating-Calipers angle of P U (-P + v*)
+    Pt sym_pair_delta0{0.0, 0.0};     // offset of partner at angle sym_pair_angle + pi (in frame sym_pair_angle)
+    AABB sym_pair_box0;               // exact combined AABB of twin at (0,0) in frame sym_pair_angle
+    Pt sym_pair_delta90{0.0, 0.0};    // same twin rotated +90 deg
+    AABB sym_pair_box90;
+    double sym_pair_fill = 0.0;
     std::vector<Pt> orig_vertices;
     Pt mean_center{0, 0};
     std::vector<Pt> centered_vertices;
     std::vector<std::vector<Pt>> base_parts;
-    std::vector<RotatedTemplate> templates;  // 8 orientations: 0, 45, 90, 135, 180, 225, 270, 315
+    std::vector<RotatedTemplate> templates;  // 8 orientations: {0,2,4,6}=Min-BBox, {1,3,5,7}=Point-Reflection / Edge-Aligned
 };
 
 static RotatedTemplate make_template(const PieceType& pt, double theta) {
@@ -374,6 +382,89 @@ static RotatedTemplate make_template(const PieceType& pt, double theta) {
         }
     }
     return rt;
+}
+
+// ============================================================================
+// POINT-REFLECTION 180-DEG CLOSURE (Kuperberg / Minkowski Centrally-Symmetric Pair)
+// Finds v* on exact NFP(P, -P) and optimal global angle theta_pair* via Rotating Calipers
+// minimizing the combined bounding box area of P U (-P + v*).
+// ============================================================================
+static void compute_point_reflection_pair(PieceType& pt) {
+    if (pt.is_circle || pt.concavity < 0.04 || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
+    double g_nfp = GAP_NFP + 2.0 * pt.simp_dev + 0.015;  // +15 microns safety for integer snapping
+    auto pad_oct = make_circumscribed_ngon(g_nfp, 8);
+
+    // Mathematical identity: P overlaps (-P + v) iff x = -y + v <=> v = x + y in P (+) P!
+    // Therefore exact NFP(P, -P) = P (+) P (+) B_{g_nfp} (NOT P (+) (-P)!).
+    Paths64 raw_sums;
+    raw_sums.reserve(pt.base_parts.size() * pt.base_parts.size());
+    for (const auto& pa : pt.base_parts) {
+        auto pa_inf = convex_minkowski_sum(pa, pad_oct);
+        for (const auto& pb : pt.base_parts) {
+            raw_sums.push_back(to_path64(convex_minkowski_sum(pa_inf, pb)));
+        }
+    }
+    Paths64 nfp = SimplifyPaths(Union(raw_sums, FillRule::NonZero), 0.05 * SCALE);
+    if (nfp.empty()) return;
+
+    auto hull_p = convex_hull(pt.centered_vertices);
+    if (hull_p.size() < 3) return;
+
+    double best_area = 1e30;
+    double best_ang = 0.0;
+    Pt best_v{0.0, 0.0};
+    bool found = false;
+
+    std::vector<Pt> comb;
+    comb.reserve(hull_p.size() * 2);
+    for (const auto& path : nfp) {
+        size_t stride = std::max<size_t>(1, path.size() / 48);
+        for (size_t idx = 0; idx < path.size(); idx += stride) {
+            Pt v{path[idx].x * INV_SCALE, path[idx].y * INV_SCALE};
+            comb.clear();
+            for (const auto& p : hull_p) comb.push_back(p);
+            for (const auto& p : hull_p) comb.push_back({v.x - p.x, v.y - p.y});
+            auto mb = min_bbox_info(comb);
+            if (mb.area < best_area) {
+                best_area = mb.area;
+                best_ang = mb.angle;
+                best_v = v;
+                found = true;
+            }
+        }
+    }
+    if (!found || best_area <= 1.0) return;
+
+    double pfill = (2.0 * pt.area) / best_area;
+    if (pfill <= pt.rect_fill + 0.05) return;  // only activate when genuinely denser than single piece!
+
+    double a0 = std::fmod(best_ang, 2.0 * PI);
+    if (a0 < 0) a0 += 2.0 * PI;
+    double ca = std::cos(a0), sa = std::sin(a0);
+    Pt d0 = rotate_pt(best_v, ca, sa);
+
+    // Exact combined AABB over ALL original vertices of both pieces in frame a0
+    AABB b0{1e30, -1e30, 1e30, -1e30};
+    for (const auto& p : pt.centered_vertices) {
+        Pt r1 = rotate_pt(p, ca, sa);
+        Pt r2{d0.x - r1.x, d0.y - r1.y};
+        b0.minx = std::min({b0.minx, r1.x, r2.x});
+        b0.maxx = std::max({b0.maxx, r1.x, r2.x});
+        b0.miny = std::min({b0.miny, r1.y, r2.y});
+        b0.maxy = std::max({b0.maxy, r1.y, r2.y});
+    }
+
+    // Also precompute +90 deg rotated twin frame (x' = -y, y' = x)
+    Pt d90{-d0.y, d0.x};
+    AABB b90{-b0.maxy, -b0.miny, b0.minx, b0.maxx};
+
+    pt.has_sym_pair = true;
+    pt.sym_pair_angle = a0;
+    pt.sym_pair_delta0 = d0;
+    pt.sym_pair_box0 = b0;
+    pt.sym_pair_delta90 = d90;
+    pt.sym_pair_box90 = b90;
+    pt.sym_pair_fill = pfill;
 }
 
 // ============================================================================
@@ -941,7 +1032,7 @@ static int run_clipper_tiled(
 }
 
 // ============================================================================
-// FAST ANYTIME 2D MAXRECTS BOTTOM-LEFT FALLBACK (< 15ms, guarantees n > 0)
+// FAST ANYTIME 2D MAXRECTS BOTTOM-LEFT FALLBACK WITH POINT-REFLECTION PAIRS (< 20ms)
 // ============================================================================
 static int run_fast_aabb_fallback(
     const std::vector<PieceType>& types,
@@ -957,49 +1048,74 @@ static int run_fast_aabb_fallback(
     const double pad = 1.04;  // strict safe AABB separation >= 1.04 mm > 1.0 mm
 
     struct FRect { double x, y, w, h; };
+    struct PackItem { int tid; bool is_pair; };
 
-    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, std::vector<Placed>& sol, double& xm) -> bool {
+    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, bool use_pairs, std::vector<Placed>& sol, double& xm) -> bool {
         sol.clear();
         xm = 0.0;
-        // Work in padded canvas [0, L + pad] x [0, W + pad] so every piece reserves (pw + pad) x (ph + pad)
         double canvas_L = L - 2.0 * BOUND_SAFE + pad;
         double canvas_W = W - 2.0 * BOUND_SAFE + pad;
         std::vector<FRect> free_rects = {{0.0, 0.0, canvas_L, canvas_W}};
         free_rects.reserve(256);
 
-        std::vector<int> seq;
+        std::vector<PackItem> seq;
         for (int tid : ord) {
             int cnt = types[tid].quantity * target_n;
-            for (int c = 0; c < cnt; ++c) seq.push_back(tid);
+            if (use_pairs && types[tid].has_sym_pair && types[tid].templates.size() >= 8) {
+                int np = cnt / 2;
+                for (int c = 0; c < np; ++c) seq.push_back({tid, true});
+                if (cnt & 1) seq.push_back({tid, false});
+            } else {
+                for (int c = 0; c < cnt; ++c) seq.push_back({tid, false});
+            }
         }
-        sol.reserve(seq.size());
+        sol.reserve(seq.size() * 2);
 
-        for (int tid : seq) {
+        for (const auto& item : seq) {
+            int tid = item.tid;
             const PieceType& pt = types[tid];
-            int nt = static_cast<int>(pt.templates.size());
-            int step = (nt >= 8) ? 2 : 1;
-            int max_ti = (nt >= 8) ? 4 : nt;  // only need 0 and 90 deg for AABB dimensions
 
             double best_score = 1e30;
             int best_ti = -1;
             double best_x = 0.0, best_y = 0.0, best_rw = 0.0, best_rh = 0.0;
 
-            for (int ti = 0; ti < max_ti; ti += step) {
-                const auto& b = pt.templates[ti].box;
-                double rw = (b.maxx - b.minx) + pad;
-                double rh = (b.maxy - b.miny) + pad;
-                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
-                for (const auto& fr : free_rects) {
-                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                        // Bottom-Left score: minimize right edge (x + rw), tie-break by y
-                        double sc = (fr.x + rw) + 0.002 * fr.y;
-                        if (sc < best_score) {
-                            best_score = sc;
-                            best_ti = ti;
-                            best_x = fr.x;
-                            best_y = fr.y;
-                            best_rw = rw;
-                            best_rh = rh;
+            if (item.is_pair) {
+                // Pair orientations: ci=0 -> templates {1, 5} (sym_pair_box0); ci=1 -> templates {3, 7} (sym_pair_box90)
+                const AABB pboxes[2] = {pt.sym_pair_box0, pt.sym_pair_box90};
+                for (int ci = 0; ci < 2; ++ci) {
+                    double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
+                    double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
+                    if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                    for (const auto& fr : free_rects) {
+                        if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                            double sc = (fr.x + rw) + 0.002 * fr.y;
+                            if (sc < best_score) {
+                                best_score = sc;
+                                best_ti = ci;
+                                best_x = fr.x; best_y = fr.y;
+                                best_rw = rw; best_rh = rh;
+                            }
+                        }
+                    }
+                }
+            } else {
+                int nt = static_cast<int>(pt.templates.size());
+                int step = (nt >= 8) ? 2 : 1;
+                int max_ti = (nt >= 8) ? 4 : nt;
+                for (int ti = 0; ti < max_ti; ti += step) {
+                    const auto& b = pt.templates[ti].box;
+                    double rw = (b.maxx - b.minx) + pad;
+                    double rh = (b.maxy - b.miny) + pad;
+                    if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                    for (const auto& fr : free_rects) {
+                        if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                            double sc = (fr.x + rw) + 0.002 * fr.y;
+                            if (sc < best_score) {
+                                best_score = sc;
+                                best_ti = ti;
+                                best_x = fr.x; best_y = fr.y;
+                                best_rw = rw; best_rh = rh;
+                            }
                         }
                     }
                 }
@@ -1022,7 +1138,6 @@ static int run_fast_aabb_fallback(
                 if (py1 < ry1 - 1e-6) next_rects.push_back({r.x, py1, r.w, ry1 - py1});
             }
             free_rects.swap(next_rects);
-            // Prune contained free rects to keep free_rects compact & fast
             for (size_t i = 0; i < free_rects.size(); ++i) {
                 for (size_t j = i + 1; j < free_rects.size(); ) {
                     const auto& a = free_rects[i];
@@ -1046,29 +1161,60 @@ static int run_fast_aabb_fallback(
                 }
             }
 
-            const auto& rt = pt.templates[best_ti];
-            Placed p;
-            p.type_idx = tid;
-            p.tmpl_idx = best_ti;
-            double px_min = BOUND_SAFE + best_x;
-            double py_min = BOUND_SAFE + best_y;
-            p.ix = static_cast<int64_t>(std::ceil((px_min - rt.box.minx) * SCALE));
-            p.iy = static_cast<int64_t>(std::ceil((py_min - rt.box.miny) * SCALE));
-            p.x = p.ix * INV_SCALE;
-            p.y = p.iy * INV_SCALE;
-            p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x,
-                           rt.box.miny + p.y, rt.box.maxy + p.y};
-            if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
-                p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) {
-                return false;
+            if (item.is_pair) {
+                int ti1 = (best_ti == 0) ? 1 : 3;
+                int ti2 = (best_ti == 0) ? 5 : 7;
+                const AABB& pb = (best_ti == 0) ? pt.sym_pair_box0 : pt.sym_pair_box90;
+                const Pt& pd = (best_ti == 0) ? pt.sym_pair_delta0 : pt.sym_pair_delta90;
+                double px_min = BOUND_SAFE + best_x;
+                double py_min = BOUND_SAFE + best_y;
+                int64_t ix1 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
+                int64_t iy1 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
+                int64_t ix2 = ix1 + static_cast<int64_t>(std::llround(pd.x * SCALE));
+                int64_t iy2 = iy1 + static_cast<int64_t>(std::llround(pd.y * SCALE));
+
+                for (int k = 0; k < 2; ++k) {
+                    int ti = (k == 0) ? ti1 : ti2;
+                    int64_t ix = (k == 0) ? ix1 : ix2;
+                    int64_t iy = (k == 0) ? iy1 : iy2;
+                    const auto& rt = pt.templates[ti];
+                    Placed p;
+                    p.type_idx = tid; p.tmpl_idx = ti;
+                    p.ix = ix; p.iy = iy;
+                    p.x = ix * INV_SCALE; p.y = iy * INV_SCALE;
+                    p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x,
+                                   rt.box.miny + p.y, rt.box.maxy + p.y};
+                    if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                        p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) {
+                        return false;
+                    }
+                    xm = std::max(xm, p.world_box.maxx);
+                    sol.push_back(std::move(p));
+                }
+            } else {
+                const auto& rt = pt.templates[best_ti];
+                Placed p;
+                p.type_idx = tid;
+                p.tmpl_idx = best_ti;
+                double px_min = BOUND_SAFE + best_x;
+                double py_min = BOUND_SAFE + best_y;
+                p.ix = static_cast<int64_t>(std::ceil((px_min - rt.box.minx) * SCALE));
+                p.iy = static_cast<int64_t>(std::ceil((py_min - rt.box.miny) * SCALE));
+                p.x = p.ix * INV_SCALE;
+                p.y = p.iy * INV_SCALE;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x,
+                               rt.box.miny + p.y, rt.box.maxy + p.y};
+                if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                    p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) {
+                    return false;
+                }
+                xm = std::max(xm, p.world_box.maxx);
+                sol.push_back(std::move(p));
             }
-            xm = std::max(xm, p.world_box.maxx);
-            sol.push_back(std::move(p));
         }
         return true;
     };
 
-    // Try 2 complementary orderings: Area-desc and MaxBBoxSide-desc
     std::vector<int> ord_maxside = type_order;
     std::sort(ord_maxside.begin(), ord_maxside.end(), [&](int a, int b) {
         const auto& ba = types[a].templates[0].box;
@@ -1079,21 +1225,23 @@ static int run_fast_aabb_fallback(
     });
 
     int best_n = 0;
-    for (const auto& ord : {type_order, ord_maxside}) {
-        int lo = best_n, hi = n_ub;
-        while (lo < hi) {
-            int mid = lo + (hi - lo + 1) / 2;
-            std::vector<Placed> tmp;
-            double xm = 0.0;
-            if (try_pack_n(mid, ord, tmp, xm)) {
-                lo = mid;
-                if (lo > best_n || (lo == best_n && xm < out_xmax)) {
-                    best_n = lo;
-                    out_sol = std::move(tmp);
-                    out_xmax = xm;
+    for (bool use_pairs : {true, false}) {
+        for (const auto& ord : {type_order, ord_maxside}) {
+            int lo = best_n, hi = n_ub;
+            while (lo < hi) {
+                int mid = lo + (hi - lo + 1) / 2;
+                std::vector<Placed> tmp;
+                double xm = 0.0;
+                if (try_pack_n(mid, ord, use_pairs, tmp, xm)) {
+                    lo = mid;
+                    if (lo > best_n || (lo == best_n && xm < out_xmax)) {
+                        best_n = lo;
+                        out_sol = std::move(tmp);
+                        out_xmax = xm;
+                    }
+                } else {
+                    hi = mid - 1;
                 }
-            } else {
-                hi = mid - 1;
             }
         }
     }
@@ -1332,15 +1480,29 @@ int main(int argc, char** argv) {
                     auto simp = simplify_with_tol(hull, simp_tol, pt.simp_dev);
                     pt.base_parts = convex_decompose(simp);
                 } else {
-                    auto simp = simplify_with_tol(pt.centered_vertices, simp_tol, pt.simp_dev);
+                    double cur_tol = simp_tol;
+                    auto simp = simplify_with_tol(pt.centered_vertices, cur_tol, pt.simp_dev);
                     pt.base_parts = convex_decompose(simp);
+                    // Hard cap convex sub-parts <= 14 to eliminate O(P^2) Minkowski blowup on 256-vertex polygons!
+                    while (pt.base_parts.size() > 14 && cur_tol < 8.0) {
+                        cur_tol *= 1.8;
+                        simp = simplify_with_tol(pt.centered_vertices, cur_tol, pt.simp_dev);
+                        pt.base_parts = convex_decompose(simp);
+                    }
+                    if (pt.base_parts.size() > 14) {
+                        auto simp_h = simplify_with_tol(hull, simp_tol, pt.simp_dev);
+                        pt.base_parts = convex_decompose(simp_h);
+                    }
                 }
 
+                // Point-Reflection 180-deg Closure: finds optimal centrally-symmetric twin frame (theta_pair*)
+                compute_point_reflection_pair(pt);
+
                 // 8 orientations: even indices {0,2,4,6} = cardinal Min-BBox (0,90,180,270 deg);
-                // odd indices {1,3,5,7} = dominant edge-aligned angles (+0,90,180,270 deg) for concave interlocking!
-                double edge_ang = dominant_edge_angle(pt.centered_vertices, mb.angle);
+                // odd indices {1,3,5,7} = Point-Reflection twin frame (if denser) else dominant edge-aligned angles!
+                double alt_ang = pt.has_sym_pair ? pt.sym_pair_angle : dominant_edge_angle(pt.centered_vertices, mb.angle);
                 for (int k = 0; k < 8; ++k) {
-                    double base_a = (k % 2 == 0) ? mb.angle : edge_ang;
+                    double base_a = (k % 2 == 0) ? mb.angle : alt_ang;
                     double a = std::fmod(base_a + (k / 2) * (PI * 0.5), 2.0 * PI);
                     if (a < 0) a += 2.0 * PI;
                     pt.templates.push_back(make_template(pt, a));
