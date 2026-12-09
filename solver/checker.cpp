@@ -304,15 +304,18 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Check pairwise gaps with AABB broad-phase
+        // Check pairwise gaps with branch-and-bound AABB broad-phase (exact violations AND exact global min_gap)
         double min_gap = std::numeric_limits<double>::infinity();
         int gap_violations = 0;
         for (size_t i = 0; i < placed.size(); ++i) {
             for (size_t j = i + 1; j < placed.size(); ++j) {
                 const auto& a = placed[i];
                 const auto& b = placed[j];
-                if (a.maxx + GAP < b.minx || b.maxx + GAP < a.minx ||
-                    a.maxy + GAP < b.miny || b.maxy + GAP < a.miny) {
+                double dx = std::max(0.0, std::max(a.minx - b.maxx, b.minx - a.maxx));
+                double dy = std::max(0.0, std::max(a.miny - b.maxy, b.miny - a.maxy));
+                double aabb_d2 = dx * dx + dy * dy;
+                double bound = std::isfinite(min_gap) ? std::max(GAP, min_gap) : std::numeric_limits<double>::infinity();
+                if (std::isfinite(bound) && aabb_d2 >= bound * bound) {
                     continue;
                 }
                 double d = piece_distance(a, b);

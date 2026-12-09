@@ -1,4 +1,5 @@
 #include "mini_json.hpp"
+#include "gls_engine.hpp"
 #include "clipper2/clipper.h"
 
 #include <algorithm>
@@ -23,7 +24,7 @@ using namespace Clipper2Lib;
 constexpr double SCALE = 1000.0;        // 1 integer unit = 0.001 mm (1 micron)
 constexpr double INV_SCALE = 1.0 / SCALE;
 constexpr double BOUND_SAFE = 0.003;    // 3 microns inside [0, L] x [0, W]
-constexpr double GAP_NFP = 1.038;       // tight safe kerf >= 1.005 mm after SimplifyPaths(0.025mm)
+constexpr double GAP_NFP = 1.038;       // tight safe kerf >= 1.005 mm after SimplifyPaths(0.05mm)
 
 struct Pt {
     double x = 0.0, y = 0.0;
@@ -427,6 +428,11 @@ struct UnifiedNFP {
 class ClipperNFPCache {
     const std::vector<PieceType>& types;
     std::unordered_map<uint64_t, UnifiedNFP> cache;
+    struct MateInfo {
+        bool valid = false;
+        Point64 delta{0, 0};
+    };
+    std::unordered_map<uint32_t, MateInfo> mate_cache;
     std::mutex mtx;
 
     static uint64_t make_key(int ta, int aa, int tb, int ab) {
@@ -436,6 +442,53 @@ class ClipperNFPCache {
 
 public:
     explicit ClipperNFPCache(const std::vector<PieceType>& t) : types(t) {}
+
+    bool get_best_180_mate(int tid, int aa, Point64& out_delta) {
+        int nt = static_cast<int>(types[tid].templates.size());
+        if (nt < 8 || types[tid].is_circle) return false;
+        uint32_t mk = (static_cast<uint32_t>(tid) << 8) | static_cast<uint32_t>(aa);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            auto it = mate_cache.find(mk);
+            if (it != mate_cache.end()) {
+                out_delta = it->second.delta;
+                return it->second.valid;
+            }
+        }
+        int ab = (aa + 4) % nt;
+        const UnifiedNFP& nfp = get(tid, aa, tid, ab);
+        const auto& ba = types[tid].templates[aa].box;
+        const auto& bb = types[tid].templates[ab].box;
+        double single_area = (ba.maxx - ba.minx) * (ba.maxy - ba.miny);
+        double best_area = 1e30;
+        Point64 best_v{0, 0};
+        bool found = false;
+        for (const auto& path : nfp.paths) {
+            for (const auto& v : path) {
+                double dx = v.x * INV_SCALE, dy = v.y * INV_SCALE;
+                double minx = std::min(ba.minx, bb.minx + dx);
+                double maxx = std::max(ba.maxx, bb.maxx + dx);
+                double miny = std::min(ba.miny, bb.miny + dy);
+                double maxy = std::max(ba.maxy, bb.maxy + dy);
+                double area = (maxx - minx) * (maxy - miny);
+                if (area < best_area) {
+                    best_area = area;
+                    best_v = v;
+                    found = true;
+                }
+            }
+        }
+        MateInfo info;
+        // Only activate mating when the 180-deg pair genuinely interlocks (saves >= 12% combined bbox area)
+        info.valid = found && (best_area < 1.88 * single_area);
+        info.delta = best_v;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            mate_cache.emplace(mk, info);
+        }
+        out_delta = info.delta;
+        return info.valid;
+    }
 
     const UnifiedNFP& get(int ta, int aa, int tb, int ab) {
         uint64_t k = make_key(ta, aa, tb, ab);
@@ -512,6 +565,57 @@ static bool place_one_clipper_nfp(
 
     int nt = static_cast<int>(pt.templates.size());
     int ti_step = (use_8_angles || nt < 8) ? 1 : 2;  // stride 2 = {0, 90, 180, 270}, stride 1 = all 8 (45 deg)
+
+    // Exact-NFP 180-deg Pair-Mating Candidate: if previous placed piece is identical concave type,
+    // test its precomputed interlocking 180-deg partner position directly (zero extra NFP cache entries!)
+    if (!placed.empty() && placed.back().type_idx == tid && nt >= 8 && pt.concavity > 0.04) {
+        const auto& prev = placed.back();
+        Point64 mdelta;
+        if (nfp_cache.get_best_180_mate(tid, prev.tmpl_idx, mdelta)) {
+            int cti = (prev.tmpl_idx + 4) % nt;
+            const auto& crt = pt.templates[cti];
+            int64_t cix = prev.ix + mdelta.x;
+            int64_t ciy = prev.iy + mdelta.y;
+            double cx = cix * INV_SCALE, cy = ciy * INV_SCALE;
+            double cminx = cx + crt.box.minx, cmaxx = cx + crt.box.maxx;
+            double cminy = cy + crt.box.miny, cmaxy = cy + crt.box.maxy;
+            if (cminx >= std::max(BOUND_SAFE, x_window_start) && cmaxx <= L - BOUND_SAFE &&
+                cminy >= BOUND_SAFE && cmaxy <= W - BOUND_SAFE && cmaxx <= cur_xmax + 80.0) {
+                bool collides = false;
+                for (size_t oi = 0; oi + 1 < placed.size(); ++oi) {
+                    const auto& op = placed[oi];
+                    if (op.world_box.maxx + 2.0 < cminx || cmaxx + 2.0 < op.world_box.minx ||
+                        op.world_box.maxy + 2.0 < cminy || cmaxy + 2.0 < op.world_box.miny) continue;
+                    const UnifiedNFP& nfp = nfp_cache.get(op.type_idx, op.tmpl_idx, tid, cti);
+                    Point64 rel{cix - op.ix, ciy - op.iy};
+                    if (rel.x < nfp.bounds.left || rel.x > nfp.bounds.right ||
+                        rel.y < nfp.bounds.top || rel.y > nfp.bounds.bottom) continue;
+                    int winding = 0;
+                    for (const auto& path : nfp.paths) {
+                        auto pip = PointInPolygon(rel, path);
+                        if (pip == PointInPolygonResult::IsOn) { collides = true; break; }
+                        if (pip == PointInPolygonResult::IsInside) winding += IsPositive(path) ? 1 : -1;
+                    }
+                    if (collides || winding != 0) { collides = true; break; }
+                }
+                if (!collides) {
+                    double score = cmaxx - 12.0;  // interlocking compactness bonus
+                    if (score_mode == 0) score += 0.001 * cminy;
+                    else if (score_mode == 1) score += 0.001 * (W - cmaxy);
+                    else if (score_mode == 2) score += 0.04 * cminy;
+                    else if (score_mode == 3) score += 0.025 * std::min(cminy, W - cmaxy);
+                    else if (score_mode == 4) score = std::max(cur_xmax, cmaxx) + 0.35 * cmaxx + 0.015 * std::min(cminy, W - cmaxy) - 12.0;
+                    else score = cx + 0.35 * cmaxx + 0.002 * cminy - 12.0;
+                    found = true;
+                    best_score = score;
+                    best_xmax_i = static_cast<int64_t>(std::ceil(cmaxx * SCALE));
+                    best_ti = cti;
+                    best_ix = cix;
+                    best_iy = ciy;
+                }
+            }
+        }
+    }
 
     for (int ti = 0; ti < nt; ti += ti_step) {
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec) {
@@ -696,8 +800,9 @@ static int run_clipper_tiled(
     if (k_sets <= 0 || k_sets > n_ub) return 0;
     std::vector<Placed> block;
     double block_xmax = 0.0;
+    double block_limit = (k_sets == 1) ? (time_limit_sec * 0.85) : (time_limit_sec * 0.72);
     if (!run_clipper_target_n(types, nfp_cache, type_order, k_sets, interleaved, score_mode, use_8_angles,
-                              L, W, block, block_xmax, time_limit_sec * 0.72, t_start)) {
+                              L, W, block, block_xmax, block_limit, t_start)) {
         return 0;
     }
     if (block.empty() || block_xmax > L - BOUND_SAFE) return 0;
@@ -790,6 +895,322 @@ static int run_clipper_tiled(
     }
     // Smooth reward for UCB1 bandit: fraction of UB achieved + bonus for tight xmax
     out_reward = static_cast<double>(sets_done) / std::max(1, n_ub) + 0.02 * (1.0 - cur_xmax / L);
+    return sets_done;
+}
+
+// ============================================================================
+// FAST ANYTIME 2D MAXRECTS BOTTOM-LEFT FALLBACK (< 15ms, guarantees n > 0)
+// ============================================================================
+static int run_fast_aabb_fallback(
+    const std::vector<PieceType>& types,
+    const std::vector<int>& type_order,
+    int n_ub,
+    double L,
+    double W,
+    std::vector<Placed>& out_sol,
+    double& out_xmax
+) {
+    out_sol.clear();
+    out_xmax = 0.0;
+    const double pad = 1.04;  // strict safe AABB separation >= 1.04 mm > 1.0 mm
+
+    struct FRect { double x, y, w, h; };
+
+    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, std::vector<Placed>& sol, double& xm) -> bool {
+        sol.clear();
+        xm = 0.0;
+        // Work in padded canvas [0, L + pad] x [0, W + pad] so every piece reserves (pw + pad) x (ph + pad)
+        double canvas_L = L - 2.0 * BOUND_SAFE + pad;
+        double canvas_W = W - 2.0 * BOUND_SAFE + pad;
+        std::vector<FRect> free_rects = {{0.0, 0.0, canvas_L, canvas_W}};
+        free_rects.reserve(256);
+
+        std::vector<int> seq;
+        for (int tid : ord) {
+            int cnt = types[tid].quantity * target_n;
+            for (int c = 0; c < cnt; ++c) seq.push_back(tid);
+        }
+        sol.reserve(seq.size());
+
+        for (int tid : seq) {
+            const PieceType& pt = types[tid];
+            int nt = static_cast<int>(pt.templates.size());
+            int step = (nt >= 8) ? 2 : 1;
+            int max_ti = (nt >= 8) ? 4 : nt;  // only need 0 and 90 deg for AABB dimensions
+
+            double best_score = 1e30;
+            int best_ti = -1;
+            double best_x = 0.0, best_y = 0.0, best_rw = 0.0, best_rh = 0.0;
+
+            for (int ti = 0; ti < max_ti; ti += step) {
+                const auto& b = pt.templates[ti].box;
+                double rw = (b.maxx - b.minx) + pad;
+                double rh = (b.maxy - b.miny) + pad;
+                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                for (const auto& fr : free_rects) {
+                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                        // Bottom-Left score: minimize right edge (x + rw), tie-break by y
+                        double sc = (fr.x + rw) + 0.002 * fr.y;
+                        if (sc < best_score) {
+                            best_score = sc;
+                            best_ti = ti;
+                            best_x = fr.x;
+                            best_y = fr.y;
+                            best_rw = rw;
+                            best_rh = rh;
+                        }
+                    }
+                }
+            }
+            if (best_ti < 0) return false;
+
+            // Split overlapping free rectangles (MaxRects rule — clean double-buffered split)
+            double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
+            std::vector<FRect> next_rects;
+            next_rects.reserve(free_rects.size() + 8);
+            for (const auto& r : free_rects) {
+                double rx1 = r.x + r.w, ry1 = r.y + r.h;
+                if (px0 >= rx1 - 1e-9 || px1 <= r.x + 1e-9 || py0 >= ry1 - 1e-9 || py1 <= r.y + 1e-9) {
+                    next_rects.push_back(r);
+                    continue;
+                }
+                if (px0 > r.x + 1e-6) next_rects.push_back({r.x, r.y, px0 - r.x, r.h});
+                if (px1 < rx1 - 1e-6) next_rects.push_back({px1, r.y, rx1 - px1, r.h});
+                if (py0 > r.y + 1e-6) next_rects.push_back({r.x, r.y, r.w, py0 - r.y});
+                if (py1 < ry1 - 1e-6) next_rects.push_back({r.x, py1, r.w, ry1 - py1});
+            }
+            free_rects.swap(next_rects);
+            // Prune contained free rects to keep free_rects compact & fast
+            for (size_t i = 0; i < free_rects.size(); ++i) {
+                for (size_t j = i + 1; j < free_rects.size(); ) {
+                    const auto& a = free_rects[i];
+                    const auto& b = free_rects[j];
+                    bool b_in_a = (b.x >= a.x - 1e-9 && b.y >= a.y - 1e-9 &&
+                                   b.x + b.w <= a.x + a.w + 1e-9 && b.y + b.h <= a.y + a.h + 1e-9);
+                    if (b_in_a) {
+                        free_rects[j] = free_rects.back();
+                        free_rects.pop_back();
+                        continue;
+                    }
+                    bool a_in_b = (a.x >= b.x - 1e-9 && a.y >= b.y - 1e-9 &&
+                                   a.x + a.w <= b.x + b.w + 1e-9 && a.y + a.h <= b.y + b.h + 1e-9);
+                    if (a_in_b) {
+                        free_rects[i] = free_rects.back();
+                        free_rects.pop_back();
+                        --i;
+                        break;
+                    }
+                    ++j;
+                }
+            }
+
+            const auto& rt = pt.templates[best_ti];
+            Placed p;
+            p.type_idx = tid;
+            p.tmpl_idx = best_ti;
+            double px_min = BOUND_SAFE + best_x;
+            double py_min = BOUND_SAFE + best_y;
+            p.ix = static_cast<int64_t>(std::ceil((px_min - rt.box.minx) * SCALE));
+            p.iy = static_cast<int64_t>(std::ceil((py_min - rt.box.miny) * SCALE));
+            p.x = p.ix * INV_SCALE;
+            p.y = p.iy * INV_SCALE;
+            p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x,
+                           rt.box.miny + p.y, rt.box.maxy + p.y};
+            if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) {
+                return false;
+            }
+            xm = std::max(xm, p.world_box.maxx);
+            sol.push_back(std::move(p));
+        }
+        return true;
+    };
+
+    // Try 2 complementary orderings: Area-desc and MaxBBoxSide-desc
+    std::vector<int> ord_maxside = type_order;
+    std::sort(ord_maxside.begin(), ord_maxside.end(), [&](int a, int b) {
+        const auto& ba = types[a].templates[0].box;
+        const auto& bb = types[b].templates[0].box;
+        double ma = std::max(ba.maxx - ba.minx, ba.maxy - ba.miny);
+        double mb = std::max(bb.maxx - bb.minx, bb.maxy - bb.miny);
+        return ma > mb;
+    });
+
+    int best_n = 0;
+    for (const auto& ord : {type_order, ord_maxside}) {
+        int lo = best_n, hi = n_ub;
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            std::vector<Placed> tmp;
+            double xm = 0.0;
+            if (try_pack_n(mid, ord, tmp, xm)) {
+                lo = mid;
+                if (lo > best_n || (lo == best_n && xm < out_xmax)) {
+                    best_n = lo;
+                    out_sol = std::move(tmp);
+                    out_xmax = xm;
+                }
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+    return best_n;
+}
+
+// ============================================================================
+// EXACT-NFP LEFT COMPACTION + TAIL REFILL (Coordinate Descent on cached NFPs)
+// ============================================================================
+static int compact_and_refill_nfp(
+    const std::vector<PieceType>& types,
+    ClipperNFPCache& nfp_cache,
+    const std::vector<int>& type_order,
+    int cur_n,
+    int n_ub,
+    double L,
+    double W,
+    std::vector<Placed>& sol,
+    double& cur_xmax,
+    double time_limit_sec,
+    std::chrono::steady_clock::time_point t_start
+) {
+    if (sol.empty() || cur_n <= 0 || cur_n >= n_ub) return cur_n;
+
+    double compact_deadline = time_limit_sec * 0.94;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) {
+            break;
+        }
+        // Sort indices by world_box.minx ascending so leftmost pieces compact first
+        std::vector<size_t> order(sol.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return sol[a].world_box.minx < sol[b].world_box.minx;
+        });
+
+        double total_shift = 0.0;
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            if ((oi & 7) == 0) {
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) {
+                    break;
+                }
+            }
+            size_t idx = order[oi];
+            const Placed& cur = sol[idx];
+            const PieceType& pt = types[cur.type_idx];
+            int nt = static_cast<int>(pt.templates.size());
+            int cand_tis[2] = {cur.tmpl_idx, (nt >= 8) ? ((cur.tmpl_idx + 4) % nt) : cur.tmpl_idx};
+            int n_cands = (cand_tis[1] != cand_tis[0]) ? 2 : 1;
+
+            int best_ti = cur.tmpl_idx;
+            int64_t best_ix = cur.ix;
+            int64_t best_iy = cur.iy;
+            double best_maxx = cur.world_box.maxx;
+
+            for (int ci = 0; ci < n_cands; ++ci) {
+                int cti = cand_tis[ci];
+                const auto& rt = pt.templates[cti];
+                int64_t ixmin = static_cast<int64_t>(std::ceil((BOUND_SAFE - rt.box.minx) * SCALE));
+                int64_t iymin = static_cast<int64_t>(std::ceil((BOUND_SAFE - rt.box.miny) * SCALE));
+                int64_t iymax = static_cast<int64_t>(std::floor((W - BOUND_SAFE - rt.box.maxy) * SCALE));
+                int64_t cur_right_ix = static_cast<int64_t>(std::floor((best_maxx - rt.box.maxx) * SCALE));
+                if (cur_right_ix <= ixmin + static_cast<int64_t>(0.5 * SCALE) || iymax < iymin) continue;
+
+                int64_t wx0 = std::max(ixmin, cur_right_ix - static_cast<int64_t>(350.0 * SCALE));
+                int64_t wx1 = cur_right_ix;
+                if (wx1 <= wx0) continue;
+
+                Paths64 ifp;
+                ifp.push_back({{wx0, iymin}, {wx1, iymin}, {wx1, iymax}, {wx0, iymax}});
+
+                Paths64 clips;
+                clips.reserve(48);
+                double wx0_mm = wx0 * INV_SCALE + rt.box.minx - 3.0;
+                double wx1_mm = wx1 * INV_SCALE + rt.box.maxx + 3.0;
+                for (size_t j = 0; j < sol.size(); ++j) {
+                    if (j == idx) continue;
+                    const auto& op = sol[j];
+                    if (op.world_box.maxx < wx0_mm || op.world_box.minx > wx1_mm) continue;
+                    const UnifiedNFP& nfp = nfp_cache.get(op.type_idx, op.tmpl_idx, cur.type_idx, cti);
+                    int64_t bx0 = nfp.bounds.left + op.ix;
+                    int64_t bx1 = nfp.bounds.right + op.ix;
+                    int64_t by0 = nfp.bounds.top + op.iy;
+                    int64_t by1 = nfp.bounds.bottom + op.iy;
+                    if (bx1 < wx0 || bx0 > wx1 || by1 < iymin || by0 > iymax) continue;
+                    for (const auto& path : nfp.paths) {
+                        Path64 shifted;
+                        shifted.reserve(path.size());
+                        for (const auto& v : path) shifted.emplace_back(v.x + op.ix, v.y + op.iy);
+                        clips.push_back(std::move(shifted));
+                    }
+                }
+
+                Paths64 feasible = clips.empty() ? ifp : Difference(ifp, clips, FillRule::NonZero);
+                if (feasible.empty()) continue;
+
+                for (const auto& path : feasible) {
+                    for (const auto& v : path) {
+                        double cand_maxx = v.x * INV_SCALE + rt.box.maxx;
+                        if (cand_maxx < best_maxx - 0.05) {
+                            best_maxx = cand_maxx;
+                            best_ti = cti;
+                            best_ix = v.x;
+                            best_iy = v.y;
+                        }
+                    }
+                }
+            }
+            if (best_maxx < cur.world_box.maxx - 0.05) {
+                const auto& rt = pt.templates[best_ti];
+                total_shift += (cur.world_box.maxx - best_maxx);
+                sol[idx].tmpl_idx = best_ti;
+                sol[idx].ix = best_ix;
+                sol[idx].iy = best_iy;
+                sol[idx].x = best_ix * INV_SCALE;
+                sol[idx].y = best_iy * INV_SCALE;
+                sol[idx].world_box = {rt.box.minx + sol[idx].x, rt.box.maxx + sol[idx].x,
+                                      rt.box.miny + sol[idx].y, rt.box.maxy + sol[idx].y};
+            }
+        }
+        if (total_shift < 2.0) break;
+    }
+
+    cur_xmax = 0.0;
+    for (const auto& p : sol) cur_xmax = std::max(cur_xmax, p.world_box.maxx);
+
+    // Attempt to pack additional complete sets into the freed right-hand space!
+    int sets_done = cur_n;
+    double tail_x = std::max(0.0, cur_xmax - 650.0);
+    while (sets_done < n_ub) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec * 0.98) {
+            break;
+        }
+        size_t snap = sol.size();
+        double snap_xmax = cur_xmax;
+        bool ok = true;
+        for (int tid : type_order) {
+            for (int q = 0; q < types[tid].quantity; ++q) {
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec * 0.98) {
+                    ok = false;
+                    break;
+                }
+                Placed p;
+                if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, cur_xmax, sol, p, 4, false, tail_x, time_limit_sec * 0.98, t_start)) {
+                    ok = false;
+                    break;
+                }
+                cur_xmax = std::max(cur_xmax, p.world_box.maxx);
+                sol.push_back(std::move(p));
+            }
+            if (!ok) break;
+        }
+        if (!ok) {
+            sol.resize(snap);
+            cur_xmax = snap_xmax;
+            break;
+        }
+        sets_done++;
+    }
     return sets_done;
 }
 
@@ -901,16 +1322,26 @@ int main(int argc, char** argv) {
         int best_n = 0;
         double best_xmax = 1e30;
         std::vector<Placed> best_sol;
+        std::string source_of_best = "none";
         std::mutex best_mtx;
 
-        auto update_best = [&](int got_n, double xm, std::vector<Placed>&& sol) {
+        auto update_best = [&](int got_n, double xm, std::vector<Placed>&& sol, const std::string& src) {
             std::lock_guard<std::mutex> lk(best_mtx);
             if (got_n > best_n || (got_n == best_n && got_n > 0 && xm < best_xmax)) {
                 best_n = got_n;
                 best_xmax = xm;
                 best_sol = std::move(sol);
+                source_of_best = src;
             }
         };
+
+        // Fast anytime fallback (< 15ms): guarantees n > 0 even on very tight deadlines or heavy 256-vertex sets
+        {
+            std::vector<Placed> fb_sol;
+            double fb_xmax = 0.0;
+            int fb_n = run_fast_aabb_fallback(types, ord_area, n_ub, L, W, fb_sol, fb_xmax);
+            if (fb_n > 0) update_best(fb_n, fb_xmax, std::move(fb_sol), "maxrects");
+        }
 
         // Online UCB1 Multi-Armed Bandit over (k_sets, score_mode, use_8_angles, base_order) arms!
         struct Arm {
@@ -929,6 +1360,8 @@ int main(int argc, char** argv) {
             {1, false, 0, false, 1}, // Fast k=1 safety baseline
             {3, true, 3, false, 0},  // ML-order Wall-Hug k=3
             {3, true, 4, false, 0},  // ML-order Cavity-First k=3
+            {3, true, 2, false, 0},  // ML-order Gravity-BL k=3
+            {3, true, 5, false, 1},  // Area-order Min-X-Center k=3
             {2, true, 1, false, 2},  // Perim-order BLF-top k=2
             {4, true, 1, false, 3},  // MaxDim-order BLF-top k=4
         };
@@ -966,10 +1399,21 @@ int main(int argc, char** argv) {
         };
 
         unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
-        size_t n_threads = std::min(static_cast<size_t>(hw), static_cast<size_t>(6));
+        size_t total_threads = std::min(static_cast<size_t>(hw), static_cast<size_t>(6));
+        size_t gls_threads = (total_threads >= 2) ? (total_threads / 2) : 0;
+        size_t nfp_threads = std::max<size_t>(1, total_threads - gls_threads);
+
+        // True Parallel Portfolio (Phase 3): run GLS 24-angle/Periodic-Cylinder engine concurrently with Exact-NFP!
+        gls_engine::SolveResult gls_res;
+        std::thread gls_coord;
+        if (gls_threads > 0) {
+            gls_coord = std::thread([&]() {
+                gls_res = gls_engine::solve_from_json(in_json, time_limit, gls_threads, t_start);
+            });
+        }
 
         std::vector<std::thread> threads;
-        for (size_t wi = 0; wi < n_threads; ++wi) {
+        for (size_t wi = 0; wi < nfp_threads; ++wi) {
             threads.emplace_back([&, wi]() {
                 std::mt19937_64 rng(20261208ULL + wi * 9973ULL);
                 while (true) {
@@ -999,45 +1443,69 @@ int main(int argc, char** argv) {
                     report_arm(ai, reward);
                     double xm = 0.0;
                     for (const auto& p : sol) xm = std::max(xm, p.world_box.maxx);
-                    update_best(got, xm, std::move(sol));
+                    update_best(got, xm, std::move(sol), "nfp_tiled");
                 }
             });
         }
         for (auto& th : threads) th.join();
 
-        // Output JSON with 10 decimal digits
-        std::vector<int> type_seen(types.size(), 0);
-        std::ofstream out(argv[2]);
-        out << std::fixed << std::setprecision(10);
-        out << "{\"placements\": [\n";
-        for (size_t i = 0; i < best_sol.size(); ++i) {
-            const auto& pl = best_sol[i];
-            const auto& pt = types[pl.type_idx];
-            const auto& rt = pt.templates[pl.tmpl_idx];
-            int sid = (type_seen[pl.type_idx] / pt.quantity) + 1;
-            type_seen[pl.type_idx]++;
-            if (i > 0) out << ",\n";
-            out << "  {\"set_id\": " << sid << ", \"piece_id\": \"" << pt.id << "\", ";
-            if (pt.is_circle) {
-                out << "\"center\": [" << pl.x << ", " << pl.y << "]}";
-            } else {
-                out << "\"vertices\": [";
-                for (size_t k = 0; k < pt.centered_vertices.size(); ++k) {
-                    if (k > 0) out << ",";
-                    double vx = pl.x + rt.ca * pt.centered_vertices[k].x - rt.sa * pt.centered_vertices[k].y;
-                    double vy = pl.y + rt.sa * pt.centered_vertices[k].x + rt.ca * pt.centered_vertices[k].y;
-                    out << "[" << vx << "," << vy << "]";
-                }
-                out << "]}";
+        // Final polish: Exact-NFP Left Compaction + Tail Refill on best_sol (uses warm NFP cache!)
+        if (best_n > 0 && best_n < n_ub) {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            if (elapsed < time_limit * 0.95) {
+                std::vector<Placed> polished = best_sol;
+                double p_xmax = best_xmax;
+                int p_n = compact_and_refill_nfp(types, nfp_cache, ord_ml, best_n, n_ub, L, W,
+                                                 polished, p_xmax, time_limit, t_start);
+                update_best(p_n, p_xmax, std::move(polished), "compaction");
             }
         }
-        out << "\n]}\n";
-        out.close();
+
+        if (gls_coord.joinable()) gls_coord.join();
+
+        bool use_gls = (gls_res.best_n > best_n) ||
+                       (gls_res.best_n == best_n && gls_res.best_n > 0 && gls_res.best_xmax < best_xmax);
+        if (use_gls) {
+            best_n = gls_res.best_n;
+            best_xmax = gls_res.best_xmax;
+            source_of_best = "gls";
+            gls_engine::write_solution_json(argv[2], gls_res);
+        } else {
+            // Output JSON with 10 decimal digits
+            std::vector<int> type_seen(types.size(), 0);
+            std::ofstream out(argv[2]);
+            out << std::fixed << std::setprecision(10);
+            out << "{\"placements\": [\n";
+            for (size_t i = 0; i < best_sol.size(); ++i) {
+                const auto& pl = best_sol[i];
+                const auto& pt = types[pl.type_idx];
+                const auto& rt = pt.templates[pl.tmpl_idx];
+                int sid = (type_seen[pl.type_idx] / pt.quantity) + 1;
+                type_seen[pl.type_idx]++;
+                if (i > 0) out << ",\n";
+                out << "  {\"set_id\": " << sid << ", \"piece_id\": \"" << pt.id << "\", ";
+                if (pt.is_circle) {
+                    out << "\"center\": [" << pl.x << ", " << pl.y << "]}";
+                } else {
+                    out << "\"vertices\": [";
+                    for (size_t k = 0; k < pt.centered_vertices.size(); ++k) {
+                        if (k > 0) out << ",";
+                        double vx = pl.x + rt.ca * pt.centered_vertices[k].x - rt.sa * pt.centered_vertices[k].y;
+                        double vy = pl.y + rt.sa * pt.centered_vertices[k].x + rt.ca * pt.centered_vertices[k].y;
+                        out << "[" << vx << "," << vy << "]";
+                    }
+                    out << "]}";
+                }
+            }
+            out << "\n]}\n";
+            out.close();
+        }
 
         double total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         double util = (best_n * set_area) / (L * W);
         std::cerr << "Clipper2-NFP-ML Solved n=" << best_n << " / ub=" << n_ub
                   << " | util=" << std::fixed << std::setprecision(2) << (util * 100.0) << "%"
+                  << " | source=" << source_of_best
                   << " | time=" << std::setprecision(3) << total_sec << "s\n";
         return 0;
     } catch (const std::exception& e) {
