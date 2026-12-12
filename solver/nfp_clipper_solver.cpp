@@ -1135,7 +1135,7 @@ static int run_fast_aabb_fallback(
             }
             if (best_ti < 0) return false;
 
-            // Split overlapping free rectangles (MaxRects rule — clean double-buffered split)
+            // Split overlapping free rectangles with double-buffered MaxRects.
             double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
             next_rects.clear();
             next_rects.reserve(free_rects.size() + 8);
