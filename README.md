@@ -91,7 +91,7 @@ Ngân sách là thời gian dành cho tìm kiếm. Thời gian toàn tiến trì
 uv run --locked python web/app.py
 ```
 
-Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chỉnh ngân sách rồi bấm **Chạy Solver**. Giao diện mặc định 5 giây và cho tải JSON lời giải hoặc SVG. Server dùng thư viện chuẩn Python, gọi binary trong `build/`. Dừng bằng **Ctrl+C**. Có thể đổi cổng bằng biến môi trường `PORT`.
+Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chỉnh ngân sách rồi bấm **Chạy Solver**. Giao diện mặc định 2 giây để chạy thử nhanh và cho tải JSON lời giải hoặc SVG. Có thể tăng ngân sách để tìm thêm phương án. Thời gian thực tế có thể vượt ngân sách tìm kiếm. Server dùng thư viện chuẩn Python, gọi binary trong `build/`. Dừng bằng **Ctrl+C**. Có thể đổi cổng bằng biến môi trường `PORT`.
 
 ## Kiểm thử và benchmark
 

@@ -46,7 +46,7 @@
       </div>
       <div class="field">
         <label>Ngân sách (giây)</label>
-        <input id="budgetInput" type="number" value="5" min="1" max="115" step="1" style="width:90px" />
+        <input id="budgetInput" type="number" value="2" min="1" max="115" step="1" style="width:90px" />
       </div>
       <button id="solveBtn">Chạy Solver</button>
       <button id="dlJsonBtn" class="secondary" disabled>Tải JSON</button>
@@ -117,7 +117,7 @@
       try {
         const payload = {
           sample: document.getElementById("sampleSelect").value,
-          time_limit: Number(document.getElementById("budgetInput").value || 5),
+          time_limit: Number(document.getElementById("budgetInput").value || 2),
         };
         if (uploadedJson) payload.input_json = uploadedJson;
         const res = await fetch("/api/solve", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });

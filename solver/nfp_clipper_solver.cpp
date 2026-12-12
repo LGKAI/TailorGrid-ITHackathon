@@ -408,7 +408,9 @@ static void compute_point_reflection_pair(PieceType& pt) {
             raw_sums.push_back(to_path64(convex_minkowski_sum(pa_inf, pt.base_parts[j])));
         }
     }
-    Paths64 nfp = SimplifyPaths(Union(raw_sums, FillRule::NonZero), 0.05 * SCALE);
+    // Sample the original offset boundary. A chord introduced by simplifying
+    // a concavity need not be safe for points between its endpoints.
+    Paths64 nfp = Union(raw_sums, FillRule::NonZero);
     if (nfp.empty()) return;
 
     auto hull_p = convex_hull(pt.centered_vertices);
@@ -421,20 +423,27 @@ static void compute_point_reflection_pair(PieceType& pt) {
 
     std::vector<Pt> comb;
     comb.reserve(hull_p.size() * 2);
+    auto consider = [&](Pt v) {
+        comb.assign(hull_p.begin(), hull_p.end());
+        for (const auto& p : hull_p) comb.push_back({v.x - p.x, v.y - p.y});
+        auto mb = min_bbox_info(comb);
+        if (mb.area < best_area) {
+            best_area = mb.area;
+            best_ang = mb.angle;
+            best_v = v;
+            found = true;
+        }
+    };
     for (const auto& path : nfp) {
-        size_t stride = std::max<size_t>(1, path.size() / 48);
-        for (size_t idx = 0; idx < path.size(); idx += stride) {
-            Pt v{path[idx].x * INV_SCALE, path[idx].y * INV_SCALE};
-            comb.clear();
-            for (const auto& p : hull_p) comb.push_back(p);
-            for (const auto& p : hull_p) comb.push_back({v.x - p.x, v.y - p.y});
-            auto mb = min_bbox_info(comb);
-            if (mb.area < best_area) {
-                best_area = mb.area;
-                best_ang = mb.angle;
-                best_v = v;
-                found = true;
-            }
+        for (size_t idx = 0; idx < path.size(); ++idx) {
+            const auto& a = path[idx];
+            const auto& b = path[(idx + 1) % path.size()];
+            Pt v{a.x * INV_SCALE, a.y * INV_SCALE};
+            Pt edge{(b.x - a.x) * INV_SCALE, (b.y - a.y) * INV_SCALE};
+            // On long edges the tightest twin box can be between vertices.
+            int steps = std::clamp(static_cast<int>(std::ceil(std::hypot(edge.x, edge.y) / 6.0)), 1, 24);
+            for (int s = 0; s < steps; ++s)
+                consider(v + edge * (static_cast<double>(s) / steps));
         }
     }
     if (!found || best_area <= 1.0) return;
@@ -1055,9 +1064,10 @@ static int run_fast_aabb_fallback(
     struct FRect { double x, y, w, h; };
     struct PackItem { int tid; bool is_pair; };
 
-    enum class Fit { Left, ShortSide, Bottom };
+    enum class Fit { Left, ShortSide, Bottom, Area };
     auto score = [](Fit fit, const FRect& r, double w, double h) {
         if (fit == Fit::ShortSide) return std::min(r.w - w, r.h - h);
+        if (fit == Fit::Area) return r.w * r.h - w * h;
         if (fit == Fit::Bottom) return r.y + h + 0.002 * r.x;
         return r.x + w + 0.002 * r.y;
     };
@@ -1080,10 +1090,23 @@ static int run_fast_aabb_fallback(
                 for (int c = 0; c < cnt; ++c) seq.push_back({tid, false});
             }
         }
+        // Quarter-turns preserve the area and short side of each box. Even
+        // a perfect tiling cannot fit if the padded boxes exceed the canvas.
+        std::vector<double> min_side(seq.size() + 1, 1e30);
+        double required = 0.0;
+        for (size_t i = seq.size(); i-- > 0; ) {
+            const auto& pt = types[seq[i].tid];
+            const auto& box = seq[i].is_pair ? pt.sym_pair_box0 : pt.templates[0].box;
+            double w = box.maxx - box.minx + pad, h = box.maxy - box.miny + pad;
+            required += w * h;
+            min_side[i] = std::min({w, h, min_side[i + 1]});
+        }
+        if (required > canvas_L * canvas_W + 1e-6) return false;
         sol.reserve(seq.size() * 2);
 
         std::vector<FRect> next_rects;
-        for (const auto& item : seq) {
+        for (size_t pos = 0; pos < seq.size(); ++pos) {
+            const auto& item = seq[pos];
             if (refining && std::chrono::steady_clock::now() >= refinement_deadline) return false;
             int tid = item.tid;
             const PieceType& pt = types[tid];
@@ -1151,6 +1174,12 @@ static int run_fast_aabb_fallback(
                 if (py1 < ry1 - 1e-6) next_rects.push_back({r.x, py1, r.w, ry1 - py1});
             }
             free_rects.swap(next_rects);
+            // Splitting only shrinks free space. Drop strips too narrow
+            // for every remaining item before quadratic containment tests.
+            const double cutoff = min_side[pos + 1] - 1e-9;
+            free_rects.erase(std::remove_if(free_rects.begin(), free_rects.end(),
+                [cutoff](const FRect& r) { return r.w < cutoff || r.h < cutoff; }),
+                free_rects.end());
             for (size_t i = 0; i < free_rects.size(); ++i) {
                 for (size_t j = i + 1; j < free_rects.size(); ) {
                     const auto& a = free_rects[i];
@@ -1261,7 +1290,7 @@ static int run_fast_aabb_fallback(
     // Small changes to the order can leave very different free strips. Probe
     // one additional complete set first and only retain completed layouts.
     std::mt19937 rng(7321);
-    for (int trial = 0; best_n < n_ub && trial < 96; ++trial) {
+    for (int trial = 0; best_n < n_ub && trial < 384; ++trial) {
         if (std::chrono::steady_clock::now() >= refinement_deadline) break;
         auto order = (trial % 2 == 0) ? type_order : ord_maxside;
         if (trial >= 4 && order.size() > 1) {
@@ -1269,11 +1298,11 @@ static int run_fast_aabb_fallback(
             for (int swap = 0; swap <= trial % 4; ++swap)
                 std::swap(order[pick(rng)], order[pick(rng)]);
         }
-        const Fit fits[] = {Fit::ShortSide, Fit::Bottom, Fit::Left};
+        const Fit fits[] = {Fit::ShortSide, Fit::Bottom, Fit::Left, Fit::Area};
         while (best_n < n_ub && std::chrono::steady_clock::now() < refinement_deadline) {
             std::vector<Placed> candidate;
             double xmax = 0.0;
-            if (!try_pack_n(best_n + 1, order, trial % 4 != 3, fits[trial % 3],
+            if (!try_pack_n(best_n + 1, order, trial % 7 != 6, fits[trial % 4],
                             true, candidate, xmax)) break;
             ++best_n;
             out_sol = std::move(candidate);

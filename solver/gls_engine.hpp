@@ -1222,9 +1222,11 @@ static bool cylinder_gls_separate(
     double sa_temp = 15.0;
 
     for (int iter = 0; iter < 120000; ++iter) {
-        if ((iter & 31) == 0) {
+        if ((iter & 3) == 0) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed > time_limit_sec) break;
+        }
+        if ((iter & 31) == 0) {
             double tot = recompute_all();
             if (tot <= 1e-12) return true;
             if (tot < best_ever_pen - 1e-4) {
@@ -1827,10 +1829,12 @@ static bool global_gls_compact(
     int weight_updates = 0;
 
     for (int iter = 0; iter < 60000; ++iter) {
-        if ((iter & 63) == 0) {
+        if ((iter & 3) == 0) {
             if (stop_flag.load(std::memory_order_relaxed)) return false;
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed > time_limit_sec) break;
+        }
+        if ((iter & 63) == 0) {
             if (recompute_all() <= 1e-12) return true;
         }
 
