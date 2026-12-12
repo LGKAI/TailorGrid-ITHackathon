@@ -390,7 +390,9 @@ static RotatedTemplate make_template(const PieceType& pt, double theta) {
 // minimizing the combined bounding box area of P U (-P + v*).
 // ============================================================================
 static void compute_point_reflection_pair(PieceType& pt) {
-    if (pt.is_circle || pt.concavity < 0.04 || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
+    // Even convex trapezoids can interlock after a half-turn. A rectangle
+    // already filled to 95% cannot gain the required five percentage points.
+    if (pt.is_circle || pt.rect_fill >= 0.95 || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
     double g_nfp = GAP_NFP + 2.0 * pt.simp_dev + 0.015;  // +15 microns safety for integer snapping
     auto pad_oct = make_circumscribed_ngon(g_nfp, 8);
 
@@ -1032,7 +1034,7 @@ static int run_clipper_tiled(
 }
 
 // ============================================================================
-// FAST ANYTIME 2D MAXRECTS BOTTOM-LEFT FALLBACK WITH POINT-REFLECTION PAIRS (< 20ms)
+// FAST ANYTIME 2D MAXRECTS BOTTOM-LEFT FALLBACK WITH POINT-REFLECTION PAIRS
 // ============================================================================
 static int run_fast_aabb_fallback(
     const std::vector<PieceType>& types,
@@ -1041,7 +1043,8 @@ static int run_fast_aabb_fallback(
     double L,
     double W,
     std::vector<Placed>& out_sol,
-    double& out_xmax
+    double& out_xmax,
+    std::chrono::steady_clock::time_point refinement_deadline
 ) {
     out_sol.clear();
     out_xmax = 0.0;
@@ -1050,7 +1053,13 @@ static int run_fast_aabb_fallback(
     struct FRect { double x, y, w, h; };
     struct PackItem { int tid; bool is_pair; };
 
-    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, bool use_pairs, std::vector<Placed>& sol, double& xm) -> bool {
+    enum class Fit { Left, ShortSide, Bottom };
+    auto score = [](Fit fit, const FRect& r, double w, double h) {
+        if (fit == Fit::ShortSide) return std::min(r.w - w, r.h - h);
+        if (fit == Fit::Bottom) return r.y + h + 0.002 * r.x;
+        return r.x + w + 0.002 * r.y;
+    };
+    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, bool use_pairs, Fit fit, bool refining, std::vector<Placed>& sol, double& xm) -> bool {
         sol.clear();
         xm = 0.0;
         double canvas_L = L - 2.0 * BOUND_SAFE + pad;
@@ -1071,7 +1080,9 @@ static int run_fast_aabb_fallback(
         }
         sol.reserve(seq.size() * 2);
 
+        std::vector<FRect> next_rects;
         for (const auto& item : seq) {
+            if (refining && std::chrono::steady_clock::now() >= refinement_deadline) return false;
             int tid = item.tid;
             const PieceType& pt = types[tid];
 
@@ -1088,7 +1099,7 @@ static int run_fast_aabb_fallback(
                     if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
                     for (const auto& fr : free_rects) {
                         if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                            double sc = (fr.x + rw) + 0.002 * fr.y;
+                            double sc = score(fit, fr, rw, rh);
                             if (sc < best_score) {
                                 best_score = sc;
                                 best_ti = ci;
@@ -1109,7 +1120,7 @@ static int run_fast_aabb_fallback(
                     if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
                     for (const auto& fr : free_rects) {
                         if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                            double sc = (fr.x + rw) + 0.002 * fr.y;
+                            double sc = score(fit, fr, rw, rh);
                             if (sc < best_score) {
                                 best_score = sc;
                                 best_ti = ti;
@@ -1124,7 +1135,7 @@ static int run_fast_aabb_fallback(
 
             // Split overlapping free rectangles (MaxRects rule — clean double-buffered split)
             double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
-            std::vector<FRect> next_rects;
+            next_rects.clear();
             next_rects.reserve(free_rects.size() + 8);
             for (const auto& r : free_rects) {
                 double rx1 = r.x + r.w, ry1 = r.y + r.h;
@@ -1232,7 +1243,7 @@ static int run_fast_aabb_fallback(
                 int mid = lo + (hi - lo + 1) / 2;
                 std::vector<Placed> tmp;
                 double xm = 0.0;
-                if (try_pack_n(mid, ord, use_pairs, tmp, xm)) {
+                if (try_pack_n(mid, ord, use_pairs, Fit::Left, false, tmp, xm)) {
                     lo = mid;
                     if (lo > best_n || (lo == best_n && xm < out_xmax)) {
                         best_n = lo;
@@ -1243,6 +1254,28 @@ static int run_fast_aabb_fallback(
                     hi = mid - 1;
                 }
             }
+        }
+    }
+    // Small changes to the order can leave very different free strips. Probe
+    // one additional complete set first and only retain completed layouts.
+    std::mt19937 rng(7321);
+    for (int trial = 0; best_n < n_ub && trial < 96; ++trial) {
+        if (std::chrono::steady_clock::now() >= refinement_deadline) break;
+        auto order = (trial % 2 == 0) ? type_order : ord_maxside;
+        if (trial >= 4 && order.size() > 1) {
+            std::uniform_int_distribution<size_t> pick(0, order.size() - 1);
+            for (int swap = 0; swap <= trial % 4; ++swap)
+                std::swap(order[pick(rng)], order[pick(rng)]);
+        }
+        const Fit fits[] = {Fit::ShortSide, Fit::Bottom, Fit::Left};
+        while (best_n < n_ub && std::chrono::steady_clock::now() < refinement_deadline) {
+            std::vector<Placed> candidate;
+            double xmax = 0.0;
+            if (!try_pack_n(best_n + 1, order, trial % 4 != 3, fits[trial % 3],
+                            true, candidate, xmax)) break;
+            ++best_n;
+            out_sol = std::move(candidate);
+            out_xmax = xmax;
         }
     }
     return best_n;
@@ -1514,6 +1547,11 @@ int main(int argc, char** argv) {
 
         int n_ub = (set_area > 0.0) ? static_cast<int>(std::floor((L * W) / set_area)) : 0;
 
+        // A circle wider than the narrow fabric dimension cannot appear in
+        // any complete set, regardless of its rotation.
+        for (const auto& pt : types) {
+            if (pt.is_circle && 2.0 * pt.radius > std::min(L, W)) n_ub = 0;
+        }
         // Build diverse orderings including Lightweight ML Feature-Ranked Ordering!
         MLWeights ml_w;
         if (argc >= 5) {
@@ -1548,11 +1586,12 @@ int main(int argc, char** argv) {
             }
         };
 
-        // Fast anytime fallback (< 15ms): guarantees n > 0 even on very tight deadlines or heavy 256-vertex sets
+        // Seed the portfolio with complete sets before the slower geometric search.
         {
             std::vector<Placed> fb_sol;
             double fb_xmax = 0.0;
-            int fb_n = run_fast_aabb_fallback(types, ord_area, n_ub, L, W, fb_sol, fb_xmax);
+            int fb_n = run_fast_aabb_fallback(types, ord_area, n_ub, L, W, fb_sol, fb_xmax,
+                t_start + std::chrono::milliseconds(static_cast<int>(std::min(1.5, time_limit * 0.18) * 1000)));
             if (fb_n > 0) update_best(fb_n, fb_xmax, std::move(fb_sol), "maxrects");
         }
 
@@ -1624,14 +1663,15 @@ int main(int argc, char** argv) {
         // True Parallel Portfolio (Phase 3): run GLS 24-angle/Periodic-Cylinder engine concurrently with Exact-NFP!
         gls_engine::SolveResult gls_res;
         std::thread gls_coord;
-        if (gls_threads > 0) {
+        if (best_n < n_ub && gls_threads > 0) {
             gls_coord = std::thread([&]() {
                 gls_res = gls_engine::solve_from_json(in_json, time_limit, gls_threads, t_start);
             });
         }
 
         std::vector<std::thread> threads;
-        for (size_t wi = 0; wi < nfp_threads; ++wi) {
+        const size_t workers = best_n < n_ub ? nfp_threads : 0;
+        for (size_t wi = 0; wi < workers; ++wi) {
             threads.emplace_back([&, wi]() {
                 std::mt19937_64 rng(20261208ULL + wi * 9973ULL);
                 while (true) {

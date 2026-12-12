@@ -60,7 +60,7 @@ class TailorGridHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            budget = float(body.get("time_limit", 10.0))
+            budget = float(body.get("time_limit", 5.0))
             budget = max(1.0, min(115.0, budget))
 
             if not SOLVER_BIN.exists() or not CHECKER_BIN.exists():
