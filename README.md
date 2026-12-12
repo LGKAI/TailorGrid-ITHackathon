@@ -55,7 +55,7 @@ TailorGrid-ITHackathon/
 └── .venv/                           # Môi trường Python cục bộ, Git bỏ qua
 ```
 
-`build/` còn chứa các tệp cấu hình CMake và kết quả JSON/SVG khi chạy. Cache tải gói Python có thể nằm trong `build/uv-cache/` ở máy đã dùng cache này. Hồ sơ đội đã điền được lưu cục bộ tại `docs/01 - Hồ sơ đăng ký IT Hackathon - Cơm Gà.docx` và bị Git bỏ qua.
+`build/` còn chứa các tệp cấu hình CMake và kết quả JSON/SVG khi chạy. Cache tải gói Python có thể nằm trong `build/uv-cache/` ở máy đã dùng cache này. Hồ sơ đăng ký đã điền của đội được lưu tại `docs/01 - Hồ sơ đăng ký IT hackathon - Cơm Gà.docx`.
 
 ## Cài đặt và build trên Windows
 
