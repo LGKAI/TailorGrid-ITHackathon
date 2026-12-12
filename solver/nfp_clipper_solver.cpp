@@ -400,10 +400,12 @@ static void compute_point_reflection_pair(PieceType& pt) {
     // Therefore exact NFP(P, -P) = P (+) P (+) B_{g_nfp} (NOT P (+) (-P)!).
     Paths64 raw_sums;
     raw_sums.reserve(pt.base_parts.size() * pt.base_parts.size());
-    for (const auto& pa : pt.base_parts) {
-        auto pa_inf = convex_minkowski_sum(pa, pad_oct);
-        for (const auto& pb : pt.base_parts) {
-            raw_sums.push_back(to_path64(convex_minkowski_sum(pa_inf, pb)));
+    // Minkowski addition is commutative. Both (i,j) and (j,i) produce
+    // the same region, so build each unordered pair only once.
+    for (size_t i = 0; i < pt.base_parts.size(); ++i) {
+        auto pa_inf = convex_minkowski_sum(pt.base_parts[i], pad_oct);
+        for (size_t j = i; j < pt.base_parts.size(); ++j) {
+            raw_sums.push_back(to_path64(convex_minkowski_sum(pa_inf, pt.base_parts[j])));
         }
     }
     Paths64 nfp = SimplifyPaths(Union(raw_sums, FillRule::NonZero), 0.05 * SCALE);
@@ -1133,7 +1135,7 @@ static int run_fast_aabb_fallback(
             }
             if (best_ti < 0) return false;
 
-            // Split overlapping free rectangles (MaxRects rule â€” clean double-buffered split)
+            // Split overlapping free rectangles (MaxRects rule — clean double-buffered split)
             double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
             next_rects.clear();
             next_rects.reserve(free_rects.size() + 8);
