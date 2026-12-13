@@ -10,6 +10,7 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+/docs/~$*.doc*
 
 # Frontend build & dependencies
 node_modules/
