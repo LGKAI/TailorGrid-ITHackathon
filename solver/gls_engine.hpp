@@ -1885,6 +1885,24 @@ static bool global_gls_compact(
             for (double m : {-0.8, 0.8})
                 try_rt(cur_rt, placed[i].tmpl_idx, placed[i].x + push_vec.x * 0.6 + perp.x * m, placed[i].y + push_vec.y * 0.6 + perp.y * m);
         }
+        // In-place cardinal (+90, +180, +270 deg) + fine (+/- 15 deg) rotations to escape angular jams!
+        if (!pt.is_circle && nt >= 4 && best_rp > 1e-12) {
+            int base_ti = (placed[i].tmpl_idx >= 0) ? placed[i].tmpl_idx : 0;
+            int step90 = std::max(1, nt / 4);
+            for (int r = 1; r <= 3; ++r) {
+                int rti = (base_ti + r * step90) % nt;
+                try_rt(pt.templates[rti], rti, placed[i].x, placed[i].y);
+                if (plen > 1e-9) {
+                    try_rt(pt.templates[rti], rti, placed[i].x + push_vec.x, placed[i].y + push_vec.y);
+                }
+            }
+            if (nt >= 12 && best_rp > 1e-12) {
+                for (int dti : {-1, 1}) {
+                    int rti = (base_ti + dti + nt) % nt;
+                    try_rt(pt.templates[rti], rti, placed[i].x, placed[i].y);
+                }
+            }
+        }
         // Pattern search along x, y
         {
             double px = best_x, py = best_y;
@@ -1907,6 +1925,84 @@ static bool global_gls_compact(
                 }
                 if (best_rp <= 1e-12) break;
             }
+        }
+        // Egeblad-inspired 1D Horizontal & Vertical Line Scan: jump out of jammed pockets along row/col!
+        if (!improved && (iter % 2 == 0)) {
+            const RotatedTemplate& srt = cur_rt;
+            int sti = placed[i].tmpl_idx;
+            double xmin = BOUND_SAFE - srt.box.minx;
+            double xmax = L - BOUND_SAFE - srt.box.maxx;
+            double ymin = BOUND_SAFE - srt.box.miny;
+            double ymax = W - BOUND_SAFE - srt.box.maxy;
+            if (xmax > xmin) {
+                double dx_step = (xmax - xmin) / 14.0;
+                double offset = u01(rng) * dx_step;
+                for (int s = 0; s < 14; ++s) {
+                    try_rt(srt, sti, xmin + offset + s * dx_step, placed[i].y);
+                    if (best_rp <= 1e-12) break;
+                }
+            }
+            if (best_rp > 1e-12 && ymax > ymin) {
+                double dy_step = (ymax - ymin) / 7.0;
+                double offset = u01(rng) * dy_step;
+                for (int s = 0; s < 7; ++s) {
+                    try_rt(srt, sti, placed[i].x, ymin + offset + s * dy_step);
+                    if (best_rp <= 1e-12) break;
+                }
+            }
+        }
+        // Imamichi/Umetani Swap Move: when stuck, try swapping piece i with another piece j!
+        if (!improved && no_improve >= 2 && N >= 2) {
+            bool swapped = false;
+            for (int tries = 0; tries < 6; ++tries) {
+                int j = static_cast<int>(rng() % N);
+                if (j == i || placed[j].type_idx == placed[i].type_idx) continue;
+                const PieceType& ptj = types[placed[j].type_idx];
+                const auto& rtj = get_tmpl(types, placed[j]);
+                double old_j_rp = 0.0;
+                Pt dummy_pv;
+                double old_j_wc = eval_piece(j, ptj, rtj, placed[j].x, placed[j].y, old_j_rp, dummy_pv);
+                double old_sum = cur_wc + old_j_wc;
+
+                double nix = placed[j].x, niy = placed[j].y;
+                double njx = placed[i].x, njy = placed[i].y;
+                clamp_xy(cur_rt, nix, niy);
+                clamp_xy(rtj, njx, njy);
+
+                // Temporarily swap in grid to evaluate exact pair cost
+                AABB old_bi = placed[i].world_box, old_bj = placed[j].world_box;
+                double old_ix = placed[i].x, old_iy = placed[i].y;
+                double old_jx = placed[j].x, old_jy = placed[j].y;
+
+                grid.remove(i, old_bi);
+                grid.remove(j, old_bj);
+                placed[i].x = nix; placed[i].y = niy;
+                placed[i].world_box = {cur_rt.box.minx + nix, cur_rt.box.maxx + nix, cur_rt.box.miny + niy, cur_rt.box.maxy + niy};
+                placed[j].x = njx; placed[j].y = njy;
+                placed[j].world_box = {rtj.box.minx + njx, rtj.box.maxx + njx, rtj.box.miny + njy, rtj.box.maxy + njy};
+                grid.insert(i, placed[i].world_box);
+                grid.insert(j, placed[j].world_box);
+
+                double new_i_rp = 0.0, new_j_rp = 0.0;
+                double new_i_wc = eval_piece(i, pt, cur_rt, nix, niy, new_i_rp, dummy_pv);
+                double new_j_wc = eval_piece(j, ptj, rtj, njx, njy, new_j_rp, dummy_pv);
+                if (new_i_wc + new_j_wc < old_sum - 1e-6) {
+                    piece_raw_pen[i] = new_i_rp;
+                    piece_raw_pen[j] = new_j_rp;
+                    no_improve = 0;
+                    swapped = true;
+                    break;
+                } else {
+                    // Revert swap
+                    grid.remove(i, placed[i].world_box);
+                    grid.remove(j, placed[j].world_box);
+                    placed[i].x = old_ix; placed[i].y = old_iy; placed[i].world_box = old_bi;
+                    placed[j].x = old_jx; placed[j].y = old_jy; placed[j].world_box = old_bj;
+                    grid.insert(i, old_bi);
+                    grid.insert(j, old_bj);
+                }
+            }
+            if (swapped) continue;
         }
         if (!improved && (iter % 3 == 0)) {
             for (int k = 0; k < 10; ++k) {
@@ -2236,49 +2332,122 @@ inline bool warm_start_push_more(
         if (elapsed > time_limit * 0.94) break;
 
         int target_n = cur_n + 1;
+        // Build Cavity-Seeded n+1 layout directly inside [0, L] x [0, W] (minimum-overlap insertion!)
+        // Works even for low-UB sets (UB=6..12) where append_one_set_overflow exceeds 1.32*L!
+        auto build_cavity_seed = [&](uint64_t seed_val) -> std::vector<Placed> {
+            std::mt19937_64 rng(seed_val);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            std::vector<Placed> seeded = cur_sol;
+            // Gentle uniform X-squeeze (0.96) to distribute breathing room across [0, L]
+            for (auto& p : seeded) {
+                const auto& rt = get_tmpl(types, p);
+                double nx = std::clamp(p.x * 0.96, BOUND_SAFE - rt.box.minx, L - BOUND_SAFE - rt.box.maxx);
+                p.x = nx;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+            }
+            for (int tid : one_set_order) {
+                const auto& pt = types[tid];
+                int nt = static_cast<int>(pt.templates.size());
+                double best_pen = 1e30;
+                double bx = L * 0.85, by = W * 0.5;
+                int bti = 0;
+                for (int s = 0; s < 20; ++s) {
+                    int ti = pt.is_circle ? 0 : static_cast<int>(rng() % nt);
+                    const auto& rt = pt.templates[ti];
+                    double xmin = BOUND_SAFE - rt.box.minx;
+                    double xmax_i = L - BOUND_SAFE - rt.box.maxx;
+                    double ymin = BOUND_SAFE - rt.box.miny;
+                    double ymax_i = W - BOUND_SAFE - rt.box.maxy;
+                    if (xmax_i < xmin || ymax_i < ymin) continue;
+                    // Bias half the samples toward the right half (where compaction frees cavities)
+                    double fx = (s < 10) ? (0.45 + 0.55 * u01(rng)) : u01(rng);
+                    double cx = xmin + fx * (xmax_i - xmin);
+                    double cy = ymin + u01(rng) * (ymax_i - ymin);
+                    double pen = 0.0;
+                    double pad = 1.003 + 2.0 * pt.simp_dev + 0.5;
+                    double cminx = rt.box.minx + cx - pad, cmaxx = rt.box.maxx + cx + pad;
+                    double cminy = rt.box.miny + cy - pad, cmaxy = rt.box.maxy + cy + pad;
+                    for (const auto& op : seeded) {
+                        if (op.world_box.maxx < cminx || op.world_box.minx > cmaxx ||
+                            op.world_box.maxy < cminy || op.world_box.miny > cmaxy) continue;
+                        Pt dummy_mtv;
+                        pen += placed_penetration(pt, rt, cx, cy, types[op.type_idx], get_tmpl(types, op), op.x, op.y, dummy_mtv, false);
+                        if (pen >= best_pen) break;
+                    }
+                    if (pen < best_pen) {
+                        best_pen = pen;
+                        bx = cx; by = cy; bti = ti;
+                        if (best_pen <= 1e-12) break;
+                    }
+                }
+                const auto& rt = pt.templates[bti];
+                Placed np;
+                np.type_idx = tid;
+                np.tmpl_idx = bti;
+                np.theta = rt.theta;
+                np.x = bx; np.y = by;
+                np.world_box = {rt.box.minx + bx, rt.box.maxx + bx, rt.box.miny + by, rt.box.maxy + by};
+                seeded.push_back(std::move(np));
+            }
+            return seeded;
+        };
+
         std::vector<Placed> cand;
         double xmax = 0.0;
-        if (!append_one_set_overflow(types, one_set_order, cur_sol, L, W, cand, xmax,
-                                     std::min(time_limit * 0.95, elapsed + 0.8), t_start)) {
-            break;
-        }
-        if (xmax <= L + 1e-9) {
+        bool has_overflow = append_one_set_overflow(types, one_set_order, cur_sol, L, W, cand, xmax,
+                                                    std::min(time_limit * 0.95, elapsed + 0.7), t_start);
+        if (has_overflow && xmax <= L + 1e-9) {
             cur_n = target_n;
             cur_xmax = xmax;
             cur_sol = std::move(cand);
             improved = true;
             continue;
         }
-        if (xmax <= L * 1.18) {
-            double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-            double gls_deadline = std::min(time_limit * 0.98, now_el + std::max(0.6, (time_limit - now_el) * 0.85));
-            std::atomic<bool> found_flag{false};
-            std::vector<Placed> win_sol;
-            std::mutex win_mtx;
-            size_t g_threads = std::min<size_t>(std::max<size_t>(1, max_threads), 4);
-            std::vector<std::thread> gts;
-            for (size_t gi = 0; gi < g_threads; ++gi) {
-                gts.emplace_back([&, gi]() {
-                    std::vector<Placed> local = cand;
-                    if (global_gls_compact(types, local, L, W, xmax, gls_deadline, t_start,
-                                           77701ULL + gi * 7919ULL + target_n * 131ULL, found_flag)) {
-                        if (!found_flag.exchange(true)) {
-                            std::lock_guard<std::mutex> lk(win_mtx);
-                            win_sol = std::move(local);
-                        }
+
+        // Prepare squeezed overflow layout if available
+        std::vector<Placed> squeezed;
+        if (has_overflow && xmax <= L * 1.45) {
+            double scale_x = (L - 10.0) / std::max(L, xmax);
+            squeezed = cand;
+            for (auto& p : squeezed) {
+                const auto& rt = get_tmpl(types, p);
+                double nx = std::clamp(p.x * scale_x, BOUND_SAFE - rt.box.minx, L - BOUND_SAFE - rt.box.maxx);
+                p.x = nx;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+            }
+        }
+
+        double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        double gls_deadline = std::min(time_limit * 0.98, now_el + std::max(0.8, (time_limit - now_el) * 0.88));
+        std::atomic<bool> found_flag{false};
+        std::vector<Placed> win_sol;
+        std::mutex win_mtx;
+        size_t g_threads = std::min<size_t>(std::max<size_t>(1, max_threads), 4);
+        std::vector<std::thread> gts;
+        for (size_t gi = 0; gi < g_threads; ++gi) {
+            gts.emplace_back([&, gi]() {
+                // Mix Cavity-Seeded n+1 (even threads or when overflow too wide) with Squeezed Overflow!
+                std::vector<Placed> local = ((gi % 2 == 0) || squeezed.empty())
+                    ? build_cavity_seed(99103ULL + gi * 13337ULL + target_n * 97ULL)
+                    : squeezed;
+                if (global_gls_compact(types, local, L, W, L, gls_deadline, t_start,
+                                       77701ULL + gi * 7919ULL + target_n * 131ULL, found_flag)) {
+                    if (!found_flag.exchange(true)) {
+                        std::lock_guard<std::mutex> lk(win_mtx);
+                        win_sol = std::move(local);
                     }
-                });
-            }
-            for (auto& th : gts) th.join();
-            if (found_flag.load()) {
-                double wxm = 0.0;
-                for (const auto& p : win_sol) wxm = std::max(wxm, p.world_box.maxx);
-                cur_n = target_n;
-                cur_xmax = wxm;
-                cur_sol = std::move(win_sol);
-                improved = true;
-                continue;
-            }
+                }
+            });
+        }
+        for (auto& th : gts) th.join();
+        if (found_flag.load()) {
+            double wxm = 0.0;
+            for (const auto& p : win_sol) wxm = std::max(wxm, p.world_box.maxx);
+            cur_n = target_n;
+            cur_xmax = wxm;
+            cur_sol = std::move(win_sol);
+            improved = true;
+            continue;
         }
         break;
     }

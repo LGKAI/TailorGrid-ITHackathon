@@ -1,13 +1,15 @@
-"""TailorGrid Web Demo & Interactive SVG Cutting Layout Viewer.
+"""TailorGrid Web Demo & Garment ROI Marker-Making Studio.
 
 Zero external dependencies (Python stdlib). Connects directly to the C++17
-solver (build/nfp_clipper_solver) and exact vector checker (build/checker).
+Portfolio solver (build/nfp_clipper_solver), GLS baseline (build/solver),
+and exact vector checker (build/checker).
 Run: uv run --locked python web/app.py
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -19,8 +21,29 @@ REPO = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 DATA_DIR = REPO / "data" / "train"
 SUFFIX = ".exe" if os.name == "nt" else ""
-SOLVER_BIN = REPO / "build" / f"nfp_clipper_solver{SUFFIX}"
+PORTFOLIO_BIN = REPO / "build" / f"nfp_clipper_solver{SUFFIX}"
+GLS_BIN = REPO / "build" / f"solver{SUFFIX}"
 CHECKER_BIN = REPO / "build" / f"checker{SUFFIX}"
+
+
+def compute_set_area_and_ub(in_data: dict) -> tuple[float, int]:
+    L = float(in_data["L"])
+    W = float(in_data["W"])
+    set_area = 0.0
+    for p in in_data["pieces"]:
+        if "radius" in p:
+            a = math.pi * float(p["radius"]) ** 2
+        else:
+            vs = p["vertices"]
+            s = 0.0
+            for i in range(len(vs)):
+                x1, y1 = vs[i]
+                x2, y2 = vs[(i + 1) % len(vs)]
+                s += x1 * y2 - x2 * y1
+            a = abs(s) * 0.5
+        set_area += int(p["quantity"]) * a
+    ub = int((L * W) // set_area) if set_area > 0 else 0
+    return set_area, ub
 
 
 class TailorGridHandler(BaseHTTPRequestHandler):
@@ -47,7 +70,11 @@ class TailorGridHandler(BaseHTTPRequestHandler):
             if DATA_DIR.exists():
                 all_files = sorted(p.name for p in DATA_DIR.glob("set_*.json"))
                 samples = all_files[::50][:20]
-            self._send_json(200, {"samples": samples, "solver_ready": SOLVER_BIN.exists()})
+            self._send_json(200, {
+                "samples": samples,
+                "portfolio_ready": PORTFOLIO_BIN.exists(),
+                "gls_ready": GLS_BIN.exists(),
+            })
             return
 
         self.send_error(404, "Not found")
@@ -60,10 +87,11 @@ class TailorGridHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            budget = float(body.get("time_limit", 2.0))
-            budget = max(1.0, min(115.0, budget))
+            budget = max(1.0, min(115.0, float(body.get("time_limit", 10.0))))
+            engine = str(body.get("engine", "portfolio"))
+            solver_bin = GLS_BIN if (engine == "gls" and GLS_BIN.exists()) else PORTFOLIO_BIN
 
-            if not SOLVER_BIN.exists() or not CHECKER_BIN.exists():
+            if not solver_bin.exists() or not CHECKER_BIN.exists():
                 self._send_json(500, {"error": "Solver binaries not found in build/. Compile C++ first."})
                 return
 
@@ -81,10 +109,11 @@ class TailorGridHandler(BaseHTTPRequestHandler):
                         return
                     in_data = json.loads(in_path.read_text(encoding="utf-8"))
 
+                set_area, n_ub = compute_set_area_and_ub(in_data)
                 out_path = td_p / "placements.json"
                 t0 = time.perf_counter()
                 sr = subprocess.run(
-                    [str(SOLVER_BIN), str(in_path), str(out_path), str(budget)],
+                    [str(solver_bin), str(in_path), str(out_path), str(budget)],
                     capture_output=True, text=True, timeout=budget + 30,
                 )
                 elapsed = time.perf_counter() - t0
@@ -103,6 +132,9 @@ class TailorGridHandler(BaseHTTPRequestHandler):
                 "input": in_data,
                 "output": out_data,
                 "checker": chk,
+                "n_ub": n_ub,
+                "set_area_mm2": round(set_area, 2),
+                "engine": engine,
                 "solver_log": sr.stderr.strip(),
                 "elapsed_s": round(elapsed, 3),
             })
@@ -113,7 +145,7 @@ class TailorGridHandler(BaseHTTPRequestHandler):
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("127.0.0.1", port), TailorGridHandler)
-    print(f"TailorGrid Web Demo running at http://127.0.0.1:{port}", flush=True)
+    print(f"TailorGrid Studio running at http://127.0.0.1:{port}", flush=True)
     server.serve_forever()
 
 
