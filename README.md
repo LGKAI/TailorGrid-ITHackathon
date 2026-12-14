@@ -34,6 +34,7 @@ TailorGrid-ITHackathon/
 │   ├── app.py                       # HTTP server Python, gọi solver và checker
 │   └── index.html                   # Giao diện chọn JSON, xem SVG và ước tính ROI
 ├── bench/
+│   ├── paired_1s.csv                # So sánh v7 và bản mới trên cùng máy Windows
 │   └── kaggle_quality_v7/           # Nhật ký benchmark 100 ca held-out và 20 ca khó
 ├── data/
 │   ├── README.md
@@ -104,6 +105,17 @@ uv run --locked python scripts/benchmark.py --count 10 --stride 100 --time 5 --s
 ```
 
 Benchmark trên chọn 10 ca `000000`, `000100`, …, `000900`. Mở `build/preview.svg` để xem sơ đồ ca đầu. Benchmark dùng checker C++, stress test dùng cả hai checker. `n/UB` là tỷ lệ so với cận diện tích và không chứng minh đạt nghiệm tối ưu. Có thể chọn solver bổ trợ bằng `--solver build/solver.exe`.
+
+Để đo trên đúng danh sách tệp trong báo cáo Quality v7, chạy hai lệnh sau từ thư mục gốc. Thay `--time` để so sánh các phiên bản ở cùng ngân sách.
+
+```powershell
+uv run --locked python scripts/benchmark.py --suite val100 --time 15
+uv run --locked python scripts/benchmark.py --suite worst20 --time 30
+```
+
+`val100` gồm 100 tệp có chỉ số từ 700 đến 997, bước 3. `worst20` gồm 20 ca có hiệu suất thấp của bản cơ sở v2. Cả hai danh sách lấy từ các CSV trong `bench/kaggle_quality_v7/`. Solver chỉ nhận JSON đầu vào. Mặc định khi không truyền tham số, benchmark lấy mỗi 50 tệp một lần như danh sách mẫu trên web. Dữ liệu chấm ẩn do BTC quản lý.
+
+Trong [lượt đối chứng Windows](bench/paired_1s.csv), nhóm chạy v7 (`9bea665`) và bản cải tiến (`c1a963f`) lần lượt trên từng tệp, đổi thứ tự sau mỗi ca. Cả hai dùng bản Release, trọng số mặc định và `--time 1`. Thời gian tính cả khởi động và ghi JSON, chưa tính checker C++. Các cột `v7_*` và `new_*` lần lượt ghi số bộ, hiệu suất (%), thời gian (giây), khe nhỏ nhất (mm) và vải thừa (mm²) của từng bản. Đo một lần mỗi cấu hình nên kết quả có thể dao động. Khi ngân sách tối đa 3 giây, solver có thể dừng sớm nếu bố cục đã đủ dày. Dùng ngân sách dài hơn để chạy đầy đủ các nhánh tìm kiếm.
 
 Để chạy solver trên toàn bộ 1.000 ca, dùng `--count 1000 --stride 1`. Với ngân sách 5 giây/ca, lượt này mất khoảng 83 phút cộng thời gian kiểm tra và khởi động tiến trình.
 
