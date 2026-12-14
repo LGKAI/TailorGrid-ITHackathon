@@ -14,9 +14,10 @@ TailorGrid-ITHackathon/
 ├── .gitignore
 ├── README.md
 ├── solver/
-│   ├── nfp_clipper_solver.cpp       # Solver chính kết hợp nhiều hướng tìm kiếm
+│   ├── nfp_clipper_solver.cpp       # Solver chính (Quality v7: MaxRects + NFP + GLS)
 │   ├── solver.cpp                   # Điểm vào CLI của solver GLS bổ trợ
-│   ├── gls_engine.hpp               # Thuật toán GLS dùng chung
+│   ├── gls_engine.hpp               # Thuật toán GLS 24 góc dùng chung
+│   ├── self_check.hpp               # Tự kiểm duyệt hình học nội bộ trước khi xuất JSON
 │   ├── checker.cpp                  # Checker C++, đo cả min_gap toàn cục
 │   └── mini_json.hpp                # Parser JSON dùng chung
 ├── checker/
@@ -31,10 +32,9 @@ TailorGrid-ITHackathon/
 │   └── analyze_dataset.py           # Phân tích toàn bộ dữ liệu huấn luyện
 ├── web/
 │   ├── app.py                       # HTTP server Python, gọi solver và checker
-│   └── index.html                   # Giao diện chọn JSON và xem/tải kết quả
-├── kaggle_train/
-│   ├── kernel-metadata.json         # Cấu hình script Kaggle
-│   └── train_ml_weights.py          # Huấn luyện trọng số xếp hạng mảnh offline
+│   └── index.html                   # Giao diện chọn JSON, xem SVG và ước tính ROI
+├── bench/
+│   └── kaggle_quality_v7/           # Nhật ký benchmark 100 ca held-out và 20 ca khó
 ├── data/
 │   ├── README.md
 │   └── train/
@@ -46,6 +46,7 @@ TailorGrid-ITHackathon/
 │   ├── 03 - Thể lệ IT Hackathon.docx
 │   ├── dataset-analysis.md
 │   ├── hackathon-preparation.md
+│   ├── solver-improvement-directions.md
 │   └── solver-technical-report.md
 ├── build/                           # Sinh cục bộ, Git bỏ qua
 │   ├── _deps/                       # Clipper2 do CMake tải và biên dịch
@@ -56,7 +57,7 @@ TailorGrid-ITHackathon/
 └── .venv/                           # Môi trường Python cục bộ, Git bỏ qua
 ```
 
-`build/` còn chứa các tệp cấu hình CMake và kết quả JSON/SVG khi chạy. Cache tải gói Python có thể nằm trong `build/uv-cache/` ở máy đã dùng cache này.
+`build/` còn chứa các tệp cấu hình CMake và kết quả JSON/SVG khi chạy thử.
 
 ## Cài đặt và build trên Windows
 
@@ -92,7 +93,7 @@ Ngân sách là thời gian dành cho tìm kiếm. Thời gian toàn tiến trì
 uv run --locked python web/app.py
 ```
 
-Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chỉnh ngân sách rồi bấm **Chạy Solver**. Giao diện mặc định 2 giây để chạy thử nhanh và cho tải JSON lời giải hoặc SVG. Có thể tăng ngân sách để tìm thêm phương án. Thời gian thực tế có thể vượt ngân sách tìm kiếm. Server dùng thư viện chuẩn Python, gọi binary trong `build/`. Dừng bằng **Ctrl+C**. Có thể đổi cổng bằng biến môi trường `PORT`.
+Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chọn động cơ thuật toán (Portfolio hoặc GLS), chỉnh ngân sách rồi bấm **Chạy Solver**. Giao diện mặc định 10 giây và cho tải JSON lời giải, SVG hoặc báo cáo CSV cùng ước tính tiết kiệm vải (ROI). Thời gian thực tế có thể vượt ngân sách tìm kiếm. Server dùng thư viện chuẩn Python, gọi binary trong `build/`. Dừng bằng **Ctrl+C**. Có thể đổi cổng bằng biến môi trường `PORT`.
 
 ## Kiểm thử và benchmark
 
@@ -112,14 +113,11 @@ uv run --locked python scripts/analyze_dataset.py
 
 Lệnh phân tích ghi lại `docs/dataset-analysis.md` từ dữ liệu đầu vào, không chạy benchmark solver.
 
-## Huấn luyện trọng số trên Kaggle
-
-`kaggle_train/train_ml_weights.py` dành cho môi trường Kaggle CPU có bật Internet. Script mang theo một bản mã nguồn C++ nhúng, tải dữ liệu và Clipper2, rồi xuất `ml_weights.json` cùng `training_summary.json` vào `/kaggle/working/`. Bản nhúng là ảnh chụp mã nguồn tại thời điểm tạo script, có thể khác solver hiện tại. Repo chưa có trọng số đã huấn luyện để nạp mặc định.
-
 ## Tài liệu cuộc thi
 
-Đề bài, thể lệ và mẫu đăng ký nằm trong `docs/`. Báo cáo kỹ thuật lưu số liệu của các đợt thử trước, cần đối chiếu phiên bản và ngân sách chạy khi so sánh. Mã chuẩn bị trước và việc sử dụng AI cần được khai báo theo yêu cầu BTC khi dùng cho vòng chung kết.
+Đề bài, thể lệ và hồ sơ đăng ký nằm trong `docs/`. Nhật ký kiểm chứng phiên bản Quality v7 (`val100 @ 15s`, `worst20 @ 30s`) lưu tại `bench/kaggle_quality_v7/`. Mã chuẩn bị trước và việc sử dụng AI cần được khai báo theo yêu cầu BTC khi dùng cho vòng chung kết.
 
 - [Chuẩn bị cuộc thi](docs/hackathon-preparation.md)
 - [Phân tích dữ liệu](docs/dataset-analysis.md)
 - [Báo cáo kỹ thuật solver](docs/solver-technical-report.md)
+- [Định hướng cải tiến solver](docs/solver-improvement-directions.md)
