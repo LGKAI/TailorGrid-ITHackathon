@@ -875,6 +875,77 @@ struct Placed {
     AABB world_box;
 };
 
+// Scan vertical lines through translated no-fit polygons. At each x, the
+// first gap in the union of blocked y intervals is a feasible center.
+// Keep the cursor for identical copies: adding pieces can only close gaps.
+static bool fill_columns(const PieceType& pt, int count, double L, double W,
+                         ClipperNFPCache& cache, std::vector<Placed>& placed,
+                         double& xmax, double limit, std::chrono::steady_clock::time_point start) {
+    using Interval = std::pair<int64_t, int64_t>;
+    std::vector<Interval> blocked;
+    std::vector<double> cuts;
+    constexpr int64_t margin = 80; // 0.08 mm inside each free interval
+    for (int ti : {0, 2, 4, 6, 1, 3, 5, 7}) {
+        if (ti >= static_cast<int>(pt.templates.size())) continue;
+        const auto& b = pt.templates[ti].box;
+        const int64_t left = std::ceil((BOUND_SAFE - b.minx) * SCALE);
+        const int64_t right = std::floor((L - BOUND_SAFE - b.maxx) * SCALE);
+        const int64_t bottom = std::ceil((BOUND_SAFE - b.miny) * SCALE);
+        const int64_t top = std::floor((W - BOUND_SAFE - b.maxy) * SCALE);
+        if (top < bottom || left > right) continue;
+        const int64_t step = std::clamp<int64_t>((b.maxx - b.minx) * SCALE / 10, 2500, 12000);
+        for (int64_t x = left; x <= right; ) {
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() >= limit)
+                return false;
+            blocked.clear();
+            for (const auto& op : placed) {
+                if (op.world_box.maxx + 2 < x * INV_SCALE + b.minx ||
+                    op.world_box.minx - 2 > x * INV_SCALE + b.maxx) continue;
+                const auto& nf = cache.get(op.type_idx, op.tmpl_idx, pt.type_idx, ti);
+                const int64_t dx = x - op.ix;
+                if (dx < nf.bounds.left || dx > nf.bounds.right) continue;
+                for (const auto& path : nf.paths) {
+                    if (path.empty()) continue;
+                    cuts.clear();
+                    auto prev = path.back();
+                    for (const auto& v : path) {
+                        if ((prev.x <= dx) != (v.x <= dx)) {
+                            cuts.push_back(prev.y + (v.y-prev.y) * double(dx-prev.x) / (v.x-prev.x));
+                        }
+                        if (v.x == dx)
+                            blocked.emplace_back(op.iy + std::min(prev.x == dx ? prev.y : v.y, v.y) - margin,
+                                                 op.iy + std::max(prev.x == dx ? prev.y : v.y, v.y) + margin);
+                        prev = v;
+                    }
+                    std::sort(cuts.begin(), cuts.end());
+                    for (size_t k = 1; k < cuts.size(); k += 2)
+                        blocked.emplace_back(op.iy + std::floor(cuts[k-1]) - margin,
+                                             op.iy + std::ceil(cuts[k]) + margin);
+                }
+            }
+            std::sort(blocked.begin(), blocked.end());
+            int64_t y = bottom;
+            for (const auto& gap : blocked) {
+                if (gap.first > y) break;
+                y = std::max(y, gap.second + 1);
+            }
+            if (y > top) {
+                if (x == right) break;
+                x = std::min(right, x + step);
+                continue;
+            }
+            Placed p;
+            p.type_idx = pt.type_idx; p.tmpl_idx = ti;
+            p.ix = x; p.iy = y; p.x = x * INV_SCALE; p.y = y * INV_SCALE;
+            p.world_box = {b.minx+p.x, b.maxx+p.x, b.miny+p.y, b.maxy+p.y};
+            placed.push_back(p);
+            xmax = std::max(xmax, p.world_box.maxx);
+            if (--count == 0) return true;
+        }
+    }
+    return false;
+}
+
 // Enhanced NFP Placement with 6 heuristics + 4-angle (cardinal) or 8-angle (45-deg) modes!
 // score_mode:
 //   0 = BLF-bottom (min x_max, tie y_min)
@@ -1752,7 +1823,7 @@ static int run_fast_aabb_fallback(
     // Reordering cannot fix a padded area overflow for the same pairing
     // mode and count. Odd and even counts may have different leftovers.
     int overflow[3] = {-1, -1, -1};
-    double best_missing = L * W * 0.025;
+    double best_missing = L * W * 0.065;
     auto try_pack_n = [&](int target_n, const std::vector<int>& ord, int pair_mode, Fit fit, bool refining, std::vector<Placed>& sol, double& xm) -> bool {
         if (overflow[pair_mode] == target_n) return false;
         sol.clear();
@@ -2047,7 +2118,7 @@ static int run_fast_aabb_fallback(
             if (!try_pack_n(best_n + 1, order, pm, fits[trial % 4], true, candidate, xmax)) break;
             ++best_n;
             repair_seed.clear();
-            best_missing = L * W * 0.025;
+            best_missing = L * W * 0.065;
             out_sol = std::move(candidate);
             out_xmax = xmax;
         }
@@ -2463,20 +2534,14 @@ int main(int argc, char** argv) {
                     --missing[p.type_idx];
                     xmax = std::max(xmax, p.world_box.maxx);
                 }
-                const double limit = std::min(time_limit * 0.58, 3.5);
+                const double limit = std::min(time_limit * 0.70, 3.5);
                 bool ok = true;
                 for (int tid : ord_area) {
-                    for (int k = 0; k < missing[tid]; ++k) {
-                        Placed next;
-                        if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, xmax,
-                                partial, next, 4, 0, 0.0, limit, t_start)) {
-                            ok = false;
-                            break;
-                        }
-                        xmax = std::max(xmax, next.world_box.maxx);
-                        partial.push_back(next);
+                    if (missing[tid] > 0 && !fill_columns(types[tid], missing[tid], L, W,
+                            nfp_cache, partial, xmax, limit, t_start)) {
+                        ok = false;
+                        break;
                     }
-                    if (!ok) break;
                 }
                 if (ok) update_best(fb_n + 1, xmax, std::move(partial), "maxrects_repair");
             }
