@@ -34,6 +34,7 @@ TailorGrid-ITHackathon/
 │   ├── app.py                       # HTTP server Python, gọi solver và checker
 │   └── index.html                   # Giao diện chọn JSON, xem SVG và ước tính ROI
 ├── bench/
+│   ├── full1000_2s.csv              # Đánh giá đủ 1.000 ca công khai (2s/ca, 2 checker)
 │   ├── scanline.csv                 # Ba lượt đo bản quét lát cắt trên 120 tệp
 │   ├── paired_1s.csv                # So sánh v7 và bản mới trên cùng máy Windows
 │   └── kaggle_quality_v7/           # Nhật ký benchmark 100 ca held-out và 20 ca khó
@@ -99,7 +100,7 @@ Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chọn �
 
 ## Kiểm thử và benchmark
 
-Trên Windows, bản quét lát cắt (`49a7bce`) đạt **80,04% trên val100** và **76,12% trên worst20** trong cả hai lượt đo với ngân sách 2 giây/ca. Lượt đầu mất trung bình 0,98 giây/ca trên val100. Xem [nhật ký từng ca](bench/scanline.csv) và [hồ sơ Cơm Gà](<docs/Hồ sơ đăng ký IT hackathon - Cơm Gà.docx>). Đây là số liệu trên dữ liệu công khai. Để chạy lại, dùng lệnh sau và thay `val100` bằng `worst20` khi cần.
+Trên Windows, bản quét lát cắt (`49a7bce`) đạt **80,04% trên val100** và **76,12% trên worst20** trong cả hai lượt đo tuần tự với ngân sách 2 giây/ca (lượt đầu mất trung bình 0,98 giây/ca trên val100). Khi mở rộng sang **đủ 1.000/1.000 ca công khai** (`2s/ca`, chạy song song 3 tiến trình trong 9,84 phút, kiểm chứng chéo bằng cả checker C++ và Python/Shapely), solver đạt **1000/1000 hợp lệ (`0` ca `n = 0`)**, tổng **18.418 bộ**, hiệu suất trung bình **79,42%** (trung vị **79,61%**, cao nhất **88,61%**, `min_gap` nhỏ nhất `1,0110 mm`); riêng **880 ca chưa từng dùng khi tinh chỉnh** đạt **79,43%** (trung vị **79,63%**). Xem [nhật ký 1.000 ca](bench/full1000_2s.csv), [nhật ký 120 ca](bench/scanline.csv) và [hồ sơ Cơm Gà](<docs/Hồ sơ đăng ký IT hackathon - Cơm Gà.docx>). Đây là số liệu trên dữ liệu công khai. Để chạy lại, dùng lệnh sau và thay `val100` bằng `worst20` khi cần.
 
 ```powershell
 uv run --locked python scripts/benchmark.py --suite val100 --time 2
