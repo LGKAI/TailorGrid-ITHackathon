@@ -34,6 +34,7 @@ TailorGrid-ITHackathon/
 │   ├── app.py                       # HTTP server Python, gọi solver và checker
 │   └── index.html                   # Giao diện chọn JSON, xem SVG và ước tính ROI
 ├── bench/
+│   ├── scanline.csv                 # Ba lượt đo bản quét lát cắt trên 120 tệp
 │   ├── paired_1s.csv                # So sánh v7 và bản mới trên cùng máy Windows
 │   └── kaggle_quality_v7/           # Nhật ký benchmark 100 ca held-out và 20 ca khó
 ├── data/
@@ -42,7 +43,7 @@ TailorGrid-ITHackathon/
 │       └── set_000000.json … set_000999.json
 ├── docs/
 │   ├── 01 - Hồ sơ đăng ký IT Hackathon.doc
-│   ├── 01 - Hồ sơ đăng ký IT hackathon - Cơm Gà.docx
+│   ├── Hồ sơ đăng ký IT hackathon - Cơm Gà.docx
 │   ├── 02 - Đề thi IT Hackathon 2026.docx
 │   ├── 03 - Thể lệ IT Hackathon.docx
 │   ├── dataset-analysis.md
@@ -97,6 +98,12 @@ uv run --locked python web/app.py
 Mở http://127.0.0.1:8080, chọn dữ liệu mẫu hoặc tải JSON, chọn động cơ thuật toán (Portfolio hoặc GLS), chỉnh ngân sách rồi bấm **Chạy Solver**. Giao diện mặc định 10 giây và cho tải JSON lời giải, SVG hoặc báo cáo CSV cùng ước tính tiết kiệm vải (ROI). Thời gian thực tế có thể vượt ngân sách tìm kiếm. Server dùng thư viện chuẩn Python, gọi binary trong `build/`. Dừng bằng **Ctrl+C**. Có thể đổi cổng bằng biến môi trường `PORT`.
 
 ## Kiểm thử và benchmark
+
+Trên Windows, bản quét lát cắt (`49a7bce`) đạt **80,04% trên val100** và **76,12% trên worst20** trong cả hai lượt đo với ngân sách 2 giây/ca. Lượt đầu mất trung bình 0,98 giây/ca trên val100. Xem [nhật ký từng ca](bench/scanline.csv) và [hồ sơ Cơm Gà](<docs/Hồ sơ đăng ký IT hackathon - Cơm Gà.docx>). Đây là số liệu trên dữ liệu công khai. Để chạy lại, dùng lệnh sau và thay `val100` bằng `worst20` khi cần.
+
+```powershell
+uv run --locked python scripts/benchmark.py --suite val100 --time 2
+```
 
 ```powershell
 uv run --locked pytest -q
