@@ -1,4 +1,5 @@
 import argparse
+import csv
 import glob
 import json
 import math
@@ -63,9 +64,10 @@ def render_svg(in_path, out_path, svg_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--count", type=int, default=20, help="Number of train files to test")
+    ap.add_argument("--suite", choices=["val100", "worst20"], help="Replay a Quality v7 file list")
+    ap.add_argument("--count", type=int, help="Limit selected files (default: entire suite or 20 samples)")
     ap.add_argument("--time", type=float, default=5.0, help="Time limit per test (sec)")
-    ap.add_argument("--stride", type=int, default=50, help="Stride through train files")
+    ap.add_argument("--stride", type=int, help="Stride through train files (default: 50)")
     ap.add_argument("--svg", type=str, default="", help="Optional SVG output path for first test")
     ap.add_argument("--solver", type=str, default="", help="Optional custom solver executable path")
     args = ap.parse_args()
@@ -76,7 +78,21 @@ def main():
     solver = args.solver or os.path.join(build_dir, f"nfp_clipper_solver{suffix}")
     checker = os.path.join(build_dir, f"checker{suffix}")
     files = sorted(glob.glob(os.path.join(repo, "data", "train", "*.json")))
-    selected = files[:: args.stride][: args.count]
+    if args.count is not None and args.count < 1:
+        ap.error("--count must be positive")
+    if args.suite:
+        if args.stride is not None:
+            ap.error("--suite uses a fixed list and cannot be combined with --stride")
+        manifest = {"val100": "val100_15s.csv", "worst20": "worst20_30s.csv"}[args.suite]
+        by_name = {os.path.basename(path): path for path in files}
+        with open(os.path.join(repo, "bench", "kaggle_quality_v7", manifest), encoding="utf-8-sig", newline="") as f:
+            selected = [by_name[row["file"]] for row in csv.DictReader(f)][:args.count]
+    else:
+        if args.stride is not None and args.stride < 1:
+            ap.error("--stride must be positive")
+        selected = files[::args.stride or 50][:args.count or 20]
+    if not selected:
+        ap.error("No input files selected")
 
     valid_cnt = 0
     total_n = 0
@@ -130,7 +146,7 @@ def main():
 
     m = len(selected)
     print("-" * 68)
-    print(f"Summary ({m} files): Valid={valid_cnt}/{m} | Avg n/UB={100.0 * total_n / max(1, total_ub):.1f}% "
+    print(f"Summary ({m} files): Valid={valid_cnt}/{m} | Sets={total_n} | Avg n/UB={100.0 * total_n / max(1, total_ub):.1f}% "
           f"| Avg Util={total_util / m:.2f}% | Avg Time={total_time / m:.2f}s | Total WA={total_wa:,.0f} mm2")
 
 

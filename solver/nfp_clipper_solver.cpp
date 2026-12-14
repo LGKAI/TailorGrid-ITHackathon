@@ -393,8 +393,8 @@ static RotatedTemplate make_template(const PieceType& pt, double theta) {
 // ============================================================================
 static void compute_point_reflection_pair(PieceType& pt) {
     // Even convex trapezoids can interlock after a half-turn. A rectangle
-    // already filled to 95% cannot gain the required five percentage points.
-    if (pt.is_circle || pt.rect_fill >= 0.95 || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
+    // already filled to 99% cannot gain a full percentage point.
+    if (pt.is_circle || pt.rect_fill >= 0.99 || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
     double g_nfp = GAP_NFP + 2.0 * pt.simp_dev + 0.015;  // +15 microns safety for integer snapping
     auto pad_oct = make_circumscribed_ngon(g_nfp, 16);   // 16-gon: cuts corner inflation +8.2% -> +1.96%!
 
@@ -424,6 +424,7 @@ static void compute_point_reflection_pair(PieceType& pt) {
 
     std::vector<Pt> comb;
     comb.reserve(hull_p.size() * 2);
+    Pt forward{}, backward{};
     auto consider = [&](Pt v) {
         comb.assign(hull_p.begin(), hull_p.end());
         for (const auto& p : hull_p) comb.push_back({v.x - p.x, v.y - p.y});
@@ -433,7 +434,9 @@ static void compute_point_reflection_pair(PieceType& pt) {
             best_ang = mb.angle;
             best_v = v;
             found = true;
+            return true;
         }
+        return false;
     };
     for (const auto& path : nfp) {
         for (size_t idx = 0; idx < path.size(); ++idx) {
@@ -443,14 +446,31 @@ static void compute_point_reflection_pair(PieceType& pt) {
             Pt edge{(b.x - a.x) * INV_SCALE, (b.y - a.y) * INV_SCALE};
             // On long edges the tightest twin box can be between vertices.
             int steps = std::clamp(static_cast<int>(std::ceil(std::hypot(edge.x, edge.y) / 6.0)), 1, 24);
-            for (int s = 0; s < steps; ++s)
-                consider(v + edge * (static_cast<double>(s) / steps));
+            for (int s = 0; s < steps; ++s) {
+                if (consider(v + edge * (static_cast<double>(s) / steps))) {
+                    forward = edge * (1.0 / steps);
+                    backward = forward * -1.0;
+                    if (s == 0) {
+                        const auto& prev = path[(idx + path.size() - 1) % path.size()];
+                        Pt back{(prev.x - a.x) * INV_SCALE, (prev.y - a.y) * INV_SCALE};
+                        double length = std::hypot(back.x, back.y);
+                        backward = back * std::min(1.0, 6.0 / std::max(length, 1e-9));
+                    }
+                }
+            }
         }
     }
     if (!found || best_area <= 1.0) return;
 
+    // Refine on both sides of the winning sample, staying on real NFP
+    // edges (including the preceding edge when the sample is a vertex).
+    const Pt anchor = best_v;
+    for (int j = 1; j < 8; ++j) {
+        consider(anchor + forward * (j / 8.0));
+        consider(anchor + backward * (j / 8.0));
+    }
     double pfill = (2.0 * pt.area) / best_area;
-    if (pfill <= pt.rect_fill + 0.05) return;  // only activate when genuinely denser than single piece!
+    if (pfill <= pt.rect_fill + 0.01) return;
 
     double a0 = std::fmod(best_ang, 2.0 * PI);
     if (a0 < 0) a0 += 2.0 * PI;
@@ -967,6 +987,7 @@ static bool place_one_clipper_nfp(
 
         bool ti_found = false;
         for (int64_t wx0 = ixmin; wx0 <= ixmax && !ti_found; wx0 += win_step) {
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec) return false;
             if (found && wx0 + rbox_maxx > best_xmax_i + static_cast<int64_t>(pad_slack * SCALE)) break;
             int64_t wx1 = std::min(ixmax, wx0 + win_w);
             if (found) {
@@ -1297,6 +1318,7 @@ static bool place_pair_clipper_nfp(
 
         bool fi_found = false;
         for (int64_t wx0 = ixmin; wx0 <= ixmax && !fi_found; wx0 += win_step) {
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > time_limit_sec) return false;
             if (found && wx0 + cbox_maxx_i > best_xmax_i + static_cast<int64_t>(pad_slack * SCALE)) break;
             int64_t wx1 = std::min(ixmax, wx0 + win_w);
             if (found) {
@@ -1710,6 +1732,7 @@ static int run_fast_aabb_fallback(
     double W,
     std::vector<Placed>& out_sol,
     double& out_xmax,
+    std::vector<Placed>& repair_seed,
     std::chrono::steady_clock::time_point refinement_deadline
 ) {
     out_sol.clear();
@@ -1726,7 +1749,12 @@ static int run_fast_aabb_fallback(
         return r.x + w + 0.002 * r.y;
     };
 
+    // Reordering cannot fix a padded area overflow for the same pairing
+    // mode and count. Odd and even counts may have different leftovers.
+    int overflow[3] = {-1, -1, -1};
+    double best_missing = L * W * 0.025;
     auto try_pack_n = [&](int target_n, const std::vector<int>& ord, int pair_mode, Fit fit, bool refining, std::vector<Placed>& sol, double& xm) -> bool {
+        if (overflow[pair_mode] == target_n) return false;
         sol.clear();
         xm = 0.0;
         double canvas_L = L - 2.0 * BOUND_SAFE + pad;
@@ -1772,7 +1800,13 @@ static int run_fast_aabb_fallback(
             required += w * h;
             min_side[i] = std::min({w, h, min_side[i + 1]});
         }
-        if (required > canvas_L * canvas_W + 1e-6) return false;
+        // For a near miss, the last few pieces may fit in concavities
+        // even when their bounding boxes cannot fit.
+        if (required > canvas_L * canvas_W + (refining ? best_missing : 0.0) + 1e-6) {
+            if (!refining) return false;
+            overflow[pair_mode] = target_n;
+            return false;
+        }
         sol.reserve(seq.size() * 2);
 
         std::vector<FRect> next_rects;
@@ -1838,7 +1872,14 @@ static int run_fast_aabb_fallback(
                     }
                 }
             }
-            if (best_ti < 0) return false;
+            if (best_ti < 0) {
+                if (refining && required < best_missing && !sol.empty()) {
+                    best_missing = required;
+                    repair_seed = sol;
+                }
+                return false;
+            }
+            required -= best_rw * best_rh;
 
             // Split overlapping free rectangles with double-buffered MaxRects.
             double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
@@ -1988,6 +2029,8 @@ static int run_fast_aabb_fallback(
     std::mt19937 rng(7321);
     const Fit fits[] = {Fit::ShortSide, Fit::Bottom, Fit::Left, Fit::Area};
     for (int trial = 0; best_n < n_ub && trial < 384; ++trial) {
+        if (std::all_of(modes.begin(), modes.end(),
+                        [&](int m) { return overflow[m] == best_n + 1; })) break;
         if (std::chrono::steady_clock::now() >= refinement_deadline) break;
         auto order = (trial % 2 == 0) ? type_order : ord_maxside;
         if (trial >= 4 && order.size() > 1) {
@@ -2003,6 +2046,8 @@ static int run_fast_aabb_fallback(
             double xmax = 0.0;
             if (!try_pack_n(best_n + 1, order, pm, fits[trial % 4], true, candidate, xmax)) break;
             ++best_n;
+            repair_seed.clear();
+            best_missing = L * W * 0.025;
             out_sol = std::move(candidate);
             out_xmax = xmax;
         }
@@ -2042,11 +2087,7 @@ static int compact_and_refill_nfp(
 
         double total_shift = 0.0;
         for (size_t oi = 0; oi < order.size(); ++oi) {
-            if ((oi & 7) == 0) {
-                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) {
-                    break;
-                }
-            }
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) break;
             size_t idx = order[oi];
             const Placed& cur = sol[idx];
             const PieceType& pt = types[cur.type_idx];
@@ -2396,21 +2437,48 @@ int main(int argc, char** argv) {
         // Expanded Cross-Type Point-Reflection Closure (pairs distinct concave piece types!)
         auto cross_pairs = compute_cross_type_pairs(types);
 
-        // Seed the portfolio with multi-heuristic MaxRects (ShortSide/Bottom/Left + CrossPair/SymPair)
-        // capped at min(0.8s, 8% budget) so Exact-NFP & Compaction retain full search time.
+        // Seed the portfolio with MaxRects, retaining a complete fallback.
         std::vector<Placed> fb_backup_sol;
         int fb_backup_n = 0;
         double fb_backup_xmax = 1e30;
         {
             std::vector<Placed> fb_sol;
             double fb_xmax = 0.0;
-            auto fb_deadline = t_start + std::chrono::milliseconds(static_cast<int>(std::min(1.5, time_limit * 0.18) * 1000));
-            int fb_n = run_fast_aabb_fallback(types, cross_pairs, ord_area, n_ub, L, W, fb_sol, fb_xmax, fb_deadline);
+            std::vector<Placed> partial;
+            auto fb_deadline = t_start + std::chrono::milliseconds(static_cast<int>(std::min(1.5, time_limit * 0.32) * 1000));
+            int fb_n = run_fast_aabb_fallback(types, cross_pairs, ord_area, n_ub, L, W, fb_sol, fb_xmax, partial, fb_deadline);
             if (fb_n > 0) {
                 fb_backup_sol = fb_sol;
                 fb_backup_n = fb_n;
                 fb_backup_xmax = fb_xmax;
                 update_best(fb_n, fb_xmax, std::move(fb_sol), "maxrects");
+            }
+            // Reconstruct exact deficits rather than assuming a partial pair
+            // represents a full set. Never publish an unfinished repair.
+            if (!partial.empty()) {
+                std::vector<int> missing(types.size());
+                for (const auto& pt : types) missing[pt.type_idx] = (fb_n + 1) * pt.quantity;
+                double xmax = 0;
+                for (const auto& p : partial) {
+                    --missing[p.type_idx];
+                    xmax = std::max(xmax, p.world_box.maxx);
+                }
+                const double limit = std::min(time_limit * 0.58, 3.5);
+                bool ok = true;
+                for (int tid : ord_area) {
+                    for (int k = 0; k < missing[tid]; ++k) {
+                        Placed next;
+                        if (!place_one_clipper_nfp(types, nfp_cache, tid, L, W, xmax,
+                                partial, next, 4, 0, 0.0, limit, t_start)) {
+                            ok = false;
+                            break;
+                        }
+                        xmax = std::max(xmax, next.world_box.maxx);
+                        partial.push_back(next);
+                    }
+                    if (!ok) break;
+                }
+                if (ok) update_best(fb_n + 1, xmax, std::move(partial), "maxrects_repair");
             }
         }
 
@@ -2503,22 +2571,24 @@ int main(int argc, char** argv) {
         size_t nfp_threads = std::max<size_t>(1, total_threads - gls_threads);
 
         // True Parallel Portfolio (Phase 3): run GLS 24-angle/Periodic-Cylinder engine concurrently with Exact-NFP!
-        // Reserve a clean ~9-12% window at the end for Exact-NFP Compaction (converts MaxRects/Tiled slack into +1 set!)
+        // Reserve a final window for Exact-NFP compaction
         // and Stage-2 Warm-Start GLS on long budgets (>= 25s).
         double stage1_gls_budget = long_budget ? (time_limit - std::min(10.0, time_limit * 0.14)) : (time_limit * 0.91);
-        double ucb_stop_sec = long_budget ? (stage1_gls_budget * 0.90) : (time_limit * 0.87);
-        double ucb_tile_sec = long_budget ? (stage1_gls_budget * 0.95) : (time_limit * 0.91);
+        // Leave the fast seed time to compact even on short interactive runs.
+        double ucb_stop_sec = long_budget ? (stage1_gls_budget * 0.90) : (time_limit * 0.72);
+        double ucb_tile_sec = long_budget ? (stage1_gls_budget * 0.95) : (time_limit * 0.78);
 
         gls_engine::SolveResult gls_res;
         std::thread gls_coord;
-        if (best_n < n_ub && gls_threads > 0) {
+        const bool fast_seed = time_limit <= 3.0 && best_n * set_area >= 0.70 * L * W;
+        if (best_n < n_ub && gls_threads > 0 && !fast_seed) {
             gls_coord = std::thread([&]() {
                 gls_res = gls_engine::solve_from_json(in_json, stage1_gls_budget, gls_threads, t_start);
             });
         }
 
         std::vector<std::thread> threads;
-        const size_t workers = (best_n < n_ub) ? nfp_threads : 0;
+        const size_t workers = (best_n < n_ub && !fast_seed) ? nfp_threads : 0;
         for (size_t wi = 0; wi < workers; ++wi) {
             threads.emplace_back([&, wi]() {
                 std::mt19937_64 rng(20261208ULL + wi * 9973ULL);
@@ -2586,7 +2656,10 @@ int main(int argc, char** argv) {
         for (auto& th : threads) th.join();
 
         // Polish Stage A: Exact-NFP Left Compaction + Full-Fabric Backfill on best_sol (uses warm NFP cache!)
-        if (best_n > 0 && best_n < n_ub) {
+        // In short runs avoid a full sweep when another complete set would
+        // require very high utilization. This is a heuristic, not a bound.
+        const bool stop_early = fast_seed && (best_n + 1.0) * set_area >= 0.85 * L * W;
+        if (!stop_early && best_n > 0 && best_n < n_ub) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed < time_limit * 0.95) {
                 std::vector<Placed> polished = best_sol;
