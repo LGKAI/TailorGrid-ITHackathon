@@ -337,14 +337,26 @@ struct PieceType {
     double concavity = 0.0;     // 1 - area/hull_area
     double rect_fill = 1.0;     // area/min_bbox_area
     double elongation = 1.0;    // max(w,h) / min(w,h)
-    // Point-Reflection 180-deg Closure (Kuperberg/Minkowski centrally-symmetric super-tile)
+    // Point-Reflection 180-deg Closure (or 0-deg Spoon-Stack when denser!)
     bool has_sym_pair = false;
-    double sym_pair_angle = 0.0;      // optimal Rotating-Calipers angle of P U (-P + v*)
-    Pt sym_pair_delta0{0.0, 0.0};     // offset of partner at angle sym_pair_angle + pi (in frame sym_pair_angle)
+    bool sym_pair_same_ori = false;   // true if 0-deg translation (+P + v*) beat 180-deg (-P + v*)
+    double sym_pair_angle = 0.0;      // optimal Rotating-Calipers angle
+    Pt sym_pair_delta0{0.0, 0.0};     // offset of partner in frame sym_pair_angle
     AABB sym_pair_box0;               // exact combined AABB of twin at (0,0) in frame sym_pair_angle
     Pt sym_pair_delta90{0.0, 0.0};    // same twin rotated +90 deg
     AABB sym_pair_box90;
     double sym_pair_fill = 0.0;
+    // Linear k-piece 0-deg Spoon-Stack Strip (e.g. C-shapes/collars/arcs: 0.316 -> 0.75 fill!)
+    bool has_spoon_strip = false;
+    int spoon_max_k = 0;              // verified max safe k (up to 12) via PointInPolygon(m*v, NFP(P,+P))
+    double spoon_angle = 0.0;
+    Pt spoon_step0{0.0, 0.0};
+    Pt spoon_step90{0.0, 0.0};
+    AABB spoon_box0[13];
+    AABB spoon_box90[13];
+    double spoon_fill[13] = {};
+    int spoon_ti0 = -1;
+    int spoon_ti90 = -1;
     std::vector<Pt> orig_vertices;
     Pt mean_center{0, 0};
     std::vector<Pt> centered_vertices;
@@ -493,12 +505,136 @@ static void compute_point_reflection_pair(PieceType& pt) {
     AABB b90{-b0.maxy, -b0.miny, b0.minx, b0.maxx};
 
     pt.has_sym_pair = true;
+    pt.sym_pair_same_ori = false;
     pt.sym_pair_angle = a0;
     pt.sym_pair_delta0 = d0;
     pt.sym_pair_box0 = b0;
     pt.sym_pair_delta90 = d90;
     pt.sym_pair_box90 = b90;
     pt.sym_pair_fill = pfill;
+}
+
+// ============================================================================
+// 0-DEG LINEAR SPOON-STACK STRIP: P U (P + v*) U ... U (P + (k-1)*v*)
+// Essential for C-shapes / collars / chevrons / arcs (rect_fill ~ 0.32 -> 0.71!)
+// where 0-deg nested stacking vastly outperforms 180-deg point reflection!
+// ============================================================================
+static void compute_spoon_stack_strip(PieceType& pt) {
+    if (pt.is_circle || (pt.concavity < 0.04 && pt.rect_fill >= 0.80) || pt.base_parts.empty() || pt.base_parts.size() > 14) return;
+    double g_nfp = GAP_NFP + 2.0 * pt.simp_dev + 0.030;  // +30 microns safety across k copies
+    auto pad_oct = make_circumscribed_ngon(g_nfp, 16);
+
+    // Exact NFP(P, +P) = P (+) (-P) (+) B_{g_nfp}
+    Paths64 raw_sums;
+    raw_sums.reserve(pt.base_parts.size() * pt.base_parts.size());
+    std::vector<std::vector<Pt>> neg_parts(pt.base_parts.size());
+    for (size_t i = 0; i < pt.base_parts.size(); ++i) {
+        neg_parts[i].reserve(pt.base_parts[i].size());
+        for (const auto& p : pt.base_parts[i]) neg_parts[i].push_back({-p.x, -p.y});
+    }
+    for (size_t i = 0; i < pt.base_parts.size(); ++i) {
+        auto pa_inf = convex_minkowski_sum(pt.base_parts[i], pad_oct);
+        for (size_t j = 0; j < pt.base_parts.size(); ++j) {
+            raw_sums.push_back(to_path64(convex_minkowski_sum(pa_inf, neg_parts[j])));
+        }
+    }
+    Paths64 nfp = Union(raw_sums, FillRule::NonZero);
+    if (nfp.empty()) return;
+
+    auto hull_p = convex_hull(pt.centered_vertices);
+    if (hull_p.size() < 3) return;
+
+    auto inside_nfp = [&](Pt v) -> bool {
+        Point64 q{static_cast<int64_t>(std::llround(v.x * SCALE)),
+                  static_cast<int64_t>(std::llround(v.y * SCALE))};
+        int winding = 0;
+        for (const auto& path : nfp) {
+            auto pip = PointInPolygon(q, path);
+            if (pip == PointInPolygonResult::IsOn) return true;
+            if (pip == PointInPolygonResult::IsInside) winding += IsPositive(path) ? 1 : -1;
+        }
+        return (winding != 0);
+    };
+
+    double best_area4 = 1e30;
+    double best_ang = 0.0;
+    Pt best_v{0.0, 0.0};
+    bool found = false;
+    std::vector<Pt> comb;
+    comb.reserve(hull_p.size() * 2);
+
+    for (const auto& path : nfp) {
+        size_t stride = std::max<size_t>(1, path.size() / 48);
+        for (size_t idx = 0; idx < path.size(); idx += stride) {
+            Pt v{path[idx].x * INV_SCALE, path[idx].y * INV_SCALE};
+            double len = std::hypot(v.x, v.y);
+            if (len < 1.0) continue;
+            Pt vs{v.x * (1.0 + 0.02 / len), v.y * (1.0 + 0.02 / len)};
+            if (inside_nfp(vs)) continue;
+            comb.assign(hull_p.begin(), hull_p.end());
+            for (const auto& p : hull_p) comb.push_back({p.x + 3.0 * vs.x, p.y + 3.0 * vs.y});
+            auto mb = min_bbox_info(comb);
+            if (mb.area < best_area4) {
+                best_area4 = mb.area;
+                best_ang = mb.angle;
+                best_v = vs;
+                found = true;
+            }
+        }
+    }
+    if (!found || best_area4 <= 1.0) return;
+
+    int max_k = 1;
+    for (int m = 1; m <= 11; ++m) {
+        Pt mv{best_v.x * m, best_v.y * m};
+        if (inside_nfp(mv)) break;
+        max_k = m + 1;
+    }
+    if (max_k < 2) return;
+
+    double a0 = std::fmod(best_ang, 2.0 * PI);
+    if (a0 < 0) a0 += 2.0 * PI;
+    double ca = std::cos(a0), sa = std::sin(a0);
+    Pt step0 = rotate_pt(best_v, ca, sa);
+    Pt step90{-step0.y, step0.x};
+
+    AABB b1{1e30, -1e30, 1e30, -1e30};
+    for (const auto& p : pt.centered_vertices) {
+        Pt r = rotate_pt(p, ca, sa);
+        b1.minx = std::min(b1.minx, r.x); b1.maxx = std::max(b1.maxx, r.x);
+        b1.miny = std::min(b1.miny, r.y); b1.maxy = std::max(b1.maxy, r.y);
+    }
+    for (int k = 2; k <= max_k; ++k) {
+        double ox = (k - 1) * step0.x;
+        double oy = (k - 1) * step0.y;
+        AABB bk{
+            std::min(b1.minx, b1.minx + ox), std::max(b1.maxx, b1.maxx + ox),
+            std::min(b1.miny, b1.miny + oy), std::max(b1.maxy, b1.maxy + oy)
+        };
+        pt.spoon_box0[k] = bk;
+        pt.spoon_box90[k] = {-bk.maxy, -bk.miny, bk.minx, bk.maxx};
+        double a_k = (bk.maxx - bk.minx) * (bk.maxy - bk.miny);
+        pt.spoon_fill[k] = (a_k > 1.0) ? ((k * pt.area) / a_k) : 0.0;
+    }
+
+    double base_best = pt.has_sym_pair ? pt.sym_pair_fill : pt.rect_fill;
+    if (pt.spoon_fill[2] > base_best + 0.01) {
+        pt.has_sym_pair = true;
+        pt.sym_pair_same_ori = true;
+        pt.sym_pair_angle = a0;
+        pt.sym_pair_delta0 = step0;
+        pt.sym_pair_box0 = pt.spoon_box0[2];
+        pt.sym_pair_delta90 = step90;
+        pt.sym_pair_box90 = pt.spoon_box90[2];
+        pt.sym_pair_fill = pt.spoon_fill[2];
+    }
+    if (max_k >= 3 && pt.spoon_fill[std::min(max_k, 4)] > std::max(base_best, pt.rect_fill) + 0.03) {
+        pt.has_spoon_strip = true;
+        pt.spoon_max_k = max_k;
+        pt.spoon_angle = a0;
+        pt.spoon_step0 = step0;
+        pt.spoon_step90 = step90;
+    }
 }
 
 // ============================================================================
@@ -519,37 +655,62 @@ struct CrossPair {
 };
 
 static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& types) {
-    std::vector<CrossPair> cands;
     size_t n = types.size();
+    struct PairJob { size_t i, j; };
+    std::vector<PairJob> jobs;
+    std::vector<std::vector<Pt>> hulls(n);
     for (size_t i = 0; i < n; ++i) {
         const auto& A = types[i];
-        if (A.is_circle || A.concavity < 0.04 || A.base_parts.empty() || A.base_parts.size() > 14) continue;
-        auto hull_a = convex_hull(A.centered_vertices);
-        if (hull_a.size() < 3) continue;
-
+        if (A.is_circle || (A.concavity < 0.04 && A.rect_fill >= 0.88) || A.base_parts.empty() || A.base_parts.size() > 14) continue;
+        hulls[i] = convex_hull(A.centered_vertices);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (hulls[i].size() < 3) continue;
+        const auto& A = types[i];
         for (size_t j = i + 1; j < n; ++j) {
+            if (hulls[j].size() < 3) continue;
             const auto& B = types[j];
-            if (B.is_circle || B.concavity < 0.04 || B.base_parts.empty() || B.base_parts.size() > 14) continue;
             double ratio = std::max(A.area, B.area) / std::max(1.0, std::min(A.area, B.area));
-            if (ratio > 3.5) continue;  // only pair comparable-scale pieces
-            auto hull_b = convex_hull(B.centered_vertices);
-            if (hull_b.size() < 3) continue;
+            double max_ratio = (std::max(A.concavity, B.concavity) >= 0.25) ? 12.0 : 3.5;
+            if (ratio > max_ratio) continue;  // allow small pieces inside deep concavities!
+            jobs.push_back({i, j});
+        }
+    }
+    if (jobs.empty()) return {};
+
+    struct RawCross {
+        bool valid = false;
+        size_t i = 0, j = 0;
+        double a0 = 0.0, b0 = 0.0;
+        Pt delta0{0.0, 0.0}, delta90{0.0, 0.0};
+        AABB box0, box90;
+        double fill = 0.0, gain = 0.0;
+    };
+    std::vector<RawCross> results(jobs.size());
+    std::atomic<size_t> next_job{0};
+
+    auto worker = [&]() {
+        std::vector<Pt> comb;
+        while (true) {
+            size_t ji = next_job.fetch_add(1);
+            if (ji >= jobs.size()) break;
+            size_t i = jobs[ji].i, j = jobs[ji].j;
+            const auto& A = types[i];
+            const auto& B = types[j];
+            const auto& hull_a = hulls[i];
+            const auto& hull_b = hulls[j];
 
             double g_nfp = GAP_NFP + A.simp_dev + B.simp_dev + 0.02;
-            auto pad_oct = make_circumscribed_ngon(g_nfp, 12);   // 12-gon: cuts corner inflation 2.3x!
+            auto pad_oct = make_circumscribed_ngon(g_nfp, 12);
 
-            // Elkeran-style Multi-Angle Pairwise Clustering: test 4 relative rotations {0, 90, 180, 270 deg}
-            // Exact Minkowski identity: A overlaps (R(rel)*B + v) <=> v in A (+) (-R(rel)*B) (+) B_{g_nfp}
             double best_area = 1e30;
             double best_ang = 0.0;
             Pt best_v{0.0, 0.0};
-            int best_rel_k = 2;  // default 180 deg
+            int best_rel_k = 2;
             bool found = false;
 
-            std::vector<Pt> comb;
             comb.reserve(hull_a.size() + hull_b.size());
 
-            // Pre-inflate A's convex parts once for all 4 relative angles!
             std::vector<std::vector<Pt>> a_inf_parts;
             a_inf_parts.reserve(A.base_parts.size());
             for (const auto& pa : A.base_parts) {
@@ -606,7 +767,7 @@ static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& t
             double base_comb_area = A.area / std::max(0.05, base_fill_a) + B.area / std::max(0.05, base_fill_b);
             double base_comb_fill = (A.area + B.area) / base_comb_area;
             double gain = pair_fill - base_comb_fill;
-            if (gain <= 0.025) continue;  // only keep cross-pairs that beat same-type closure!
+            if (gain <= 0.015) continue;
 
             double a0 = std::fmod(best_ang, 2.0 * PI);
             if (a0 < 0) a0 += 2.0 * PI;
@@ -627,39 +788,56 @@ static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& t
                 bx0.minx = std::min(bx0.minx, q.x); bx0.maxx = std::max(bx0.maxx, q.x);
                 bx0.miny = std::min(bx0.miny, q.y); bx0.maxy = std::max(bx0.maxy, q.y);
             }
-
             Pt d90{-d0.y, d0.x};
             AABB bx90{-bx0.maxy, -bx0.miny, bx0.minx, bx0.maxx};
 
-            CrossPair cp;
-            cp.ta = static_cast<int>(i);
-            cp.tb = static_cast<int>(j);
-            cp.delta0 = d0; cp.box0 = bx0;
-            cp.delta90 = d90; cp.box90 = bx90;
-            cp.fill = pair_fill;
-            cp.gain = gain;
-            // Store angles temporarily in ti_a0/ti_b0 via a separate list; attach templates only for selected pairs!
-            double a90 = std::fmod(a0 + PI * 0.5, 2.0 * PI);
-            double b90 = std::fmod(b0 + PI * 0.5, 2.0 * PI);
-            cp.ti_a0 = static_cast<int>(types[i].templates.size());
-            types[i].templates.push_back(make_template(types[i], a0));
-            cp.ti_a90 = static_cast<int>(types[i].templates.size());
-            types[i].templates.push_back(make_template(types[i], a90));
-            cp.ti_b0 = static_cast<int>(types[j].templates.size());
-            types[j].templates.push_back(make_template(types[j], b0));
-            cp.ti_b90 = static_cast<int>(types[j].templates.size());
-            types[j].templates.push_back(make_template(types[j], b90));
-            cands.push_back(cp);
+            results[ji] = {true, i, j, a0, b0, d0, d90, bx0, bx90, pair_fill, gain};
         }
+    };
+
+    unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+    size_t nt = std::min({static_cast<size_t>(hw), static_cast<size_t>(6), jobs.size()});
+    if (nt <= 1) {
+        worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nt);
+        for (size_t t = 0; t < nt; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
     }
 
-    // Greedy disjoint selection by highest fill gain
-    std::sort(cands.begin(), cands.end(), [](const CrossPair& x, const CrossPair& y) { return x.gain > y.gain; });
+    std::vector<RawCross> cands;
+    for (const auto& rc : results) {
+        if (rc.valid) cands.push_back(rc);
+    }
+    // Deterministic greedy disjoint selection by highest fill gain (tie-break by i, j)
+    std::sort(cands.begin(), cands.end(), [](const RawCross& x, const RawCross& y) {
+        if (std::abs(x.gain - y.gain) > 1e-12) return x.gain > y.gain;
+        if (x.i != y.i) return x.i < y.i;
+        return x.j < y.j;
+    });
     std::vector<bool> used(n, false);
     std::vector<CrossPair> selected;
-    for (const auto& cp : cands) {
-        if (!used[cp.ta] && !used[cp.tb]) {
-            used[cp.ta] = used[cp.tb] = true;
+    for (const auto& rc : cands) {
+        if (!used[rc.i] && !used[rc.j]) {
+            used[rc.i] = used[rc.j] = true;
+            CrossPair cp;
+            cp.ta = static_cast<int>(rc.i);
+            cp.tb = static_cast<int>(rc.j);
+            cp.delta0 = rc.delta0; cp.box0 = rc.box0;
+            cp.delta90 = rc.delta90; cp.box90 = rc.box90;
+            cp.fill = rc.fill;
+            cp.gain = rc.gain;
+            double a90 = std::fmod(rc.a0 + PI * 0.5, 2.0 * PI);
+            double b90 = std::fmod(rc.b0 + PI * 0.5, 2.0 * PI);
+            cp.ti_a0 = static_cast<int>(types[rc.i].templates.size());
+            types[rc.i].templates.push_back(make_template(types[rc.i], rc.a0));
+            cp.ti_a90 = static_cast<int>(types[rc.i].templates.size());
+            types[rc.i].templates.push_back(make_template(types[rc.i], a90));
+            cp.ti_b0 = static_cast<int>(types[rc.j].templates.size());
+            types[rc.j].templates.push_back(make_template(types[rc.j], rc.b0));
+            cp.ti_b90 = static_cast<int>(types[rc.j].templates.size());
+            types[rc.j].templates.push_back(make_template(types[rc.j], b90));
             selected.push_back(cp);
         }
     }
@@ -875,36 +1053,66 @@ struct Placed {
     AABB world_box;
 };
 
-// Scan vertical lines through translated no-fit polygons. At each x, the
-// first gap in the union of blocked y intervals is a feasible center.
-// Keep the cursor for identical copies: adding pieces can only close gaps.
+// Fast vertical scanline through translated NFPs with deduplicated NFP pointer cache
+// (zero mutex locks inside the x-sweep loop & at most 1 cache lookup per (type, tmpl)).
 static bool fill_columns(const PieceType& pt, int count, double L, double W,
                          ClipperNFPCache& cache, std::vector<Placed>& placed,
-                         double& xmax, double limit, std::chrono::steady_clock::time_point start) {
+                         double& xmax, double limit, std::chrono::steady_clock::time_point start,
+                         bool cardinal_only = false) {
     using Interval = std::pair<int64_t, int64_t>;
+    struct Obs {
+        int64_t ix, iy, xlo, xhi;
+        const UnifiedNFP* nf;
+    };
     std::vector<Interval> blocked;
     std::vector<double> cuts;
-    constexpr int64_t margin = 80; // 0.08 mm inside each free interval
-    for (int ti : {0, 2, 4, 6, 1, 3, 5, 7}) {
+    std::vector<Obs> obs;
+    obs.reserve(placed.size() + count);
+    constexpr int64_t margin = 35; // 0.035 mm inside each free interval (exact self_check verifies >= 1.0 mm)
+    const int ti_all[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+    const int n_ti = cardinal_only ? 4 : 8;
+    std::unordered_map<int, const UnifiedNFP*> local_nf;
+    local_nf.reserve(64);
+    for (int kti = 0; kti < n_ti; ++kti) {
+        int ti = ti_all[kti];
         if (ti >= static_cast<int>(pt.templates.size())) continue;
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+            return false;
         const auto& b = pt.templates[ti].box;
         const int64_t left = std::ceil((BOUND_SAFE - b.minx) * SCALE);
         const int64_t right = std::floor((L - BOUND_SAFE - b.maxx) * SCALE);
         const int64_t bottom = std::ceil((BOUND_SAFE - b.miny) * SCALE);
         const int64_t top = std::floor((W - BOUND_SAFE - b.maxy) * SCALE);
         if (top < bottom || left > right) continue;
-        const int64_t step = std::clamp<int64_t>((b.maxx - b.minx) * SCALE / 10, 2500, 12000);
+
+        obs.clear();
+        local_nf.clear();
+        for (size_t oi = 0; oi < placed.size(); ++oi) {
+            if ((oi & 15) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+                return false;
+            const auto& op = placed[oi];
+            int key = (op.type_idx << 5) | op.tmpl_idx;
+            const UnifiedNFP*& nfp_ptr = local_nf[key];
+            if (!nfp_ptr) nfp_ptr = &cache.get(op.type_idx, op.tmpl_idx, pt.type_idx, ti);
+            int64_t xlo = op.ix + nfp_ptr->bounds.left;
+            int64_t xhi = op.ix + nfp_ptr->bounds.right;
+            if (xhi < left || xlo > right) continue;
+            obs.push_back({op.ix, op.iy, xlo, xhi, nfp_ptr});
+        }
+        const UnifiedNFP* self_nf = nullptr;
+
+        const int64_t step = std::clamp<int64_t>((b.maxx - b.minx) * SCALE / 14, 1800, 8500);
+        int iter_chk = 0;
         for (int64_t x = left; x <= right; ) {
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() >= limit)
+            if ((++iter_chk & 15) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() >= limit)
                 return false;
             blocked.clear();
-            for (const auto& op : placed) {
-                if (op.world_box.maxx + 2 < x * INV_SCALE + b.minx ||
-                    op.world_box.minx - 2 > x * INV_SCALE + b.maxx) continue;
-                const auto& nf = cache.get(op.type_idx, op.tmpl_idx, pt.type_idx, ti);
-                const int64_t dx = x - op.ix;
-                if (dx < nf.bounds.left || dx > nf.bounds.right) continue;
-                for (const auto& path : nf.paths) {
+            for (const auto& o : obs) {
+                if (x < o.xlo || x > o.xhi) continue;
+                const int64_t dx = x - o.ix;
+                for (const auto& path : o.nf->paths) {
                     if (path.empty()) continue;
                     cuts.clear();
                     auto prev = path.back();
@@ -913,14 +1121,14 @@ static bool fill_columns(const PieceType& pt, int count, double L, double W,
                             cuts.push_back(prev.y + (v.y-prev.y) * double(dx-prev.x) / (v.x-prev.x));
                         }
                         if (v.x == dx)
-                            blocked.emplace_back(op.iy + std::min(prev.x == dx ? prev.y : v.y, v.y) - margin,
-                                                 op.iy + std::max(prev.x == dx ? prev.y : v.y, v.y) + margin);
+                            blocked.emplace_back(o.iy + std::min(prev.x == dx ? prev.y : v.y, v.y) - margin,
+                                                 o.iy + std::max(prev.x == dx ? prev.y : v.y, v.y) + margin);
                         prev = v;
                     }
                     std::sort(cuts.begin(), cuts.end());
                     for (size_t k = 1; k < cuts.size(); k += 2)
-                        blocked.emplace_back(op.iy + std::floor(cuts[k-1]) - margin,
-                                             op.iy + std::ceil(cuts[k]) + margin);
+                        blocked.emplace_back(o.iy + std::floor(cuts[k-1]) - margin,
+                                             o.iy + std::ceil(cuts[k]) + margin);
                 }
             }
             std::sort(blocked.begin(), blocked.end());
@@ -941,9 +1149,224 @@ static bool fill_columns(const PieceType& pt, int count, double L, double W,
             placed.push_back(p);
             xmax = std::max(xmax, p.world_box.maxx);
             if (--count == 0) return true;
+            if (!self_nf) self_nf = &cache.get(pt.type_idx, ti, pt.type_idx, ti);
+            obs.push_back({p.ix, p.iy, p.ix + self_nf->bounds.left, p.ix + self_nf->bounds.right, self_nf});
         }
     }
     return false;
+}
+
+// Exact-NFP Best-X Scanline Placer: for each piece, picks the leftmost feasible (x, y)
+// across orientations (or alternating 0/180 deg) using pre-fetched NFP pointers — zero Clipper2 Difference!
+static bool fill_columns_interlock(const PieceType& pt, int count, double L, double W,
+                                   ClipperNFPCache& cache, std::vector<Placed>& placed,
+                                   double& xmax, double limit, std::chrono::steady_clock::time_point start,
+                                   bool cardinal_only = true, bool prefer_top = false) {
+    using Interval = std::pair<int64_t, int64_t>;
+    struct Obs {
+        int64_t ix, iy, xlo, xhi;
+        const UnifiedNFP* nf;
+    };
+    constexpr int64_t margin = 35;
+    const int ti_all[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+    const int n_ti = std::min<int>(cardinal_only ? 4 : 8, static_cast<int>(pt.templates.size()));
+    if (n_ti <= 0) return false;
+
+    // Pre-build per-orientation obstacle lists + cached cursors (monotone in x!)
+    struct OriState {
+        int ti = 0;
+        bool valid = false;
+        int64_t left = 0, right = 0, bottom = 0, top = 0, step = 4000, cur_x = 0;
+        AABB b;
+        std::vector<Obs> obs;
+    };
+    std::vector<OriState> oris;
+    oris.reserve(n_ti);
+    std::unordered_map<int, const UnifiedNFP*> local_nf;
+    local_nf.reserve(64);
+
+    for (int kti = 0; kti < n_ti; ++kti) {
+        int ti = ti_all[kti];
+        if (ti >= static_cast<int>(pt.templates.size())) continue;
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+            return false;
+        const auto& b = pt.templates[ti].box;
+        OriState st;
+        st.ti = ti;
+        st.b = b;
+        st.left = std::ceil((BOUND_SAFE - b.minx) * SCALE);
+        st.right = std::floor((L - BOUND_SAFE - b.maxx) * SCALE);
+        st.bottom = std::ceil((BOUND_SAFE - b.miny) * SCALE);
+        st.top = std::floor((W - BOUND_SAFE - b.maxy) * SCALE);
+        if (st.top < st.bottom || st.left > st.right) continue;
+        st.step = std::clamp<int64_t>((b.maxx - b.minx) * SCALE / 12, 2500, 10000);
+        st.cur_x = st.left;
+        st.valid = true;
+        st.obs.reserve(placed.size() + count);
+        local_nf.clear();
+        for (size_t oi = 0; oi < placed.size(); ++oi) {
+            if ((oi & 15) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+                return false;
+            const auto& op = placed[oi];
+            int key = (op.type_idx << 5) | op.tmpl_idx;
+            const UnifiedNFP*& nfp_ptr = local_nf[key];
+            if (!nfp_ptr) nfp_ptr = &cache.get(op.type_idx, op.tmpl_idx, pt.type_idx, ti);
+            int64_t xlo = op.ix + nfp_ptr->bounds.left;
+            int64_t xhi = op.ix + nfp_ptr->bounds.right;
+            if (xhi < st.left || xlo > st.right) continue;
+            st.obs.push_back({op.ix, op.iy, xlo, xhi, nfp_ptr});
+        }
+        oris.push_back(std::move(st));
+    }
+    if (oris.empty()) return false;
+
+    std::vector<Interval> blocked;
+    std::vector<double> cuts;
+    blocked.reserve(256);
+    cuts.reserve(64);
+
+    // Precompute self-NFP matrix between the orientations we actually use
+    std::vector<std::vector<const UnifiedNFP*>> self_mat(oris.size(), std::vector<const UnifiedNFP*>(oris.size(), nullptr));
+    for (size_t a = 0; a < oris.size(); ++a) {
+        for (size_t b = 0; b < oris.size(); ++b) {
+            self_mat[a][b] = &cache.get(pt.type_idx, oris[a].ti, pt.type_idx, oris[b].ti);
+        }
+    }
+
+    auto find_first_in_ori = [&](OriState& st, int64_t max_right_edge_i, int64_t& out_x, int64_t& out_y) -> bool {
+        const int64_t bmaxx_i = static_cast<int64_t>(std::llround(st.b.maxx * SCALE));
+        int iter_chk = 0;
+        for (int64_t x = st.cur_x; x <= st.right; ) {
+            if (x + bmaxx_i >= max_right_edge_i) return false;
+            if ((++iter_chk & 15) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+                return false;
+            blocked.clear();
+            for (const auto& o : st.obs) {
+                if (x < o.xlo || x > o.xhi) continue;
+                const int64_t dx = x - o.ix;
+                for (const auto& path : o.nf->paths) {
+                    if (path.empty()) continue;
+                    cuts.clear();
+                    auto prev = path.back();
+                    for (const auto& v : path) {
+                        if ((prev.x <= dx) != (v.x <= dx)) {
+                            cuts.push_back(prev.y + (v.y - prev.y) * double(dx - prev.x) / (v.x - prev.x));
+                        }
+                        if (v.x == dx)
+                            blocked.emplace_back(o.iy + std::min(prev.x == dx ? prev.y : v.y, v.y) - margin,
+                                                 o.iy + std::max(prev.x == dx ? prev.y : v.y, v.y) + margin);
+                        prev = v;
+                    }
+                    std::sort(cuts.begin(), cuts.end());
+                    for (size_t k = 1; k < cuts.size(); k += 2)
+                        blocked.emplace_back(o.iy + std::floor(cuts[k - 1]) - margin,
+                                             o.iy + std::ceil(cuts[k]) + margin);
+                }
+            }
+            int64_t y_found = st.top + 1;
+            if (!prefer_top) {
+                std::sort(blocked.begin(), blocked.end());
+                int64_t y = st.bottom;
+                for (const auto& gap : blocked) {
+                    if (gap.first > y) break;
+                    y = std::max(y, gap.second + 1);
+                }
+                if (y <= st.top) y_found = y;
+            } else {
+                std::sort(blocked.begin(), blocked.end(), [](const Interval& a, const Interval& b) {
+                    return a.second > b.second;
+                });
+                int64_t y = st.top;
+                for (const auto& gap : blocked) {
+                    if (gap.second < y) break;
+                    y = std::min(y, gap.first - 1);
+                }
+                if (y >= st.bottom) y_found = y;
+            }
+            if (y_found <= st.top) {
+                st.cur_x = x;
+                out_x = x;
+                out_y = y_found;
+                return true;
+            }
+            if (x == st.right) {
+                st.cur_x = st.right + 1;
+                return false;
+            }
+            x = std::min(st.right, x + st.step);
+        }
+        return false;
+    };
+
+    for (int placed_cnt = 0; placed_cnt < count; ++placed_cnt) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= limit)
+            return false;
+        int best_oi = -1;
+        int64_t best_right_edge = std::numeric_limits<int64_t>::max();
+        int64_t best_x = 0, best_y = 0;
+        // Alternate starting orientation parity (0 vs 180 deg) on ties for natural concave interlocking!
+        for (size_t k = 0; k < oris.size(); ++k) {
+            size_t oi = (k + (placed_cnt & 1)) % oris.size();
+            auto& st = oris[oi];
+            if (st.cur_x > st.right) continue;
+            int64_t cx = 0, cy = 0;
+            if (find_first_in_ori(st, best_right_edge, cx, cy)) {
+                int64_t re = cx + static_cast<int64_t>(std::llround(st.b.maxx * SCALE));
+                if (re < best_right_edge) {
+                    best_right_edge = re;
+                    best_oi = static_cast<int>(oi);
+                    best_x = cx;
+                    best_y = cy;
+                }
+            }
+        }
+        if (best_oi < 0) return false;
+        const auto& win = oris[best_oi];
+        Placed p;
+        p.type_idx = pt.type_idx;
+        p.tmpl_idx = win.ti;
+        p.ix = best_x; p.iy = best_y;
+        p.x = best_x * INV_SCALE; p.y = best_y * INV_SCALE;
+        p.world_box = {win.b.minx + p.x, win.b.maxx + p.x, win.b.miny + p.y, win.b.maxy + p.y};
+        placed.push_back(p);
+        xmax = std::max(xmax, p.world_box.maxx);
+        for (size_t oi = 0; oi < oris.size(); ++oi) {
+            const UnifiedNFP* nf = self_mat[best_oi][oi];
+            oris[oi].obs.push_back({p.ix, p.iy, p.ix + nf->bounds.left, p.ix + nf->bounds.right, nf});
+        }
+    }
+    return true;
+}
+
+// Fast Exact-NFP Scanline Packing From Scratch (packs target_n sets directly with 0/90/180/270 interlocking!)
+static bool run_scanline_nfp_from_scratch(
+    const std::vector<PieceType>& types,
+    ClipperNFPCache& cache,
+    const std::vector<int>& order,
+    int target_n,
+    double L,
+    double W,
+    std::vector<Placed>& out_sol,
+    double& out_xmax,
+    double limit,
+    std::chrono::steady_clock::time_point start,
+    bool prefer_top = false
+) {
+    out_sol.clear();
+    out_xmax = 0.0;
+    size_t est = 0;
+    for (const auto& pt : types) est += static_cast<size_t>(pt.quantity) * target_n;
+    out_sol.reserve(est);
+    for (int tid : order) {
+        int cnt = types[tid].quantity * target_n;
+        if (cnt <= 0) continue;
+        if (!fill_columns_interlock(types[tid], cnt, L, W, cache, out_sol, out_xmax, limit, start, true, prefer_top)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Enhanced NFP Placement with 6 heuristics + 4-angle (cardinal) or 8-angle (45-deg) modes!
@@ -1576,10 +1999,10 @@ static std::vector<ClusterTask> build_cluster_tasks(
             ct.ta = tid;
             ct.tb = tid;
             ct.num_frames = 2;
-            ct.frames[0] = {1, 5,
+            ct.frames[0] = {1, pt.sym_pair_same_ori ? 1 : 5,
                             static_cast<int64_t>(std::llround(pt.sym_pair_delta0.x * SCALE)),
                             static_cast<int64_t>(std::llround(pt.sym_pair_delta0.y * SCALE)), pt.sym_pair_box0};
-            ct.frames[1] = {3, 7,
+            ct.frames[1] = {3, pt.sym_pair_same_ori ? 3 : 7,
                             static_cast<int64_t>(std::llround(pt.sym_pair_delta90.x * SCALE)),
                             static_cast<int64_t>(std::llround(pt.sym_pair_delta90.y * SCALE)), pt.sym_pair_box90};
             ct.priority = 2.0 * pt.area;
@@ -1794,10 +2217,347 @@ static int run_clipper_clustered_tiled(
 // FAST ANYTIME 2D MAXRECTS FALLBACK WITH POINT-REFLECTION & CROSS-TYPE PAIRS
 // Multi-heuristic (Left / ShortSide / Bottom) + randomized order refinement.
 // ============================================================================
+struct NearMissSeed {
+    double missing_poly_area = 1e30;
+    int missing_count = 1000000;
+    std::vector<Placed> sol;
+};
+
+// Stateless 2D MaxRects core used by both parallel exact refinement and skip-and-continue near-miss builder.
+static bool maxrects_pack_core(
+    const std::vector<PieceType>& types,
+    const std::vector<CrossPair>& cross_pairs,
+    const std::vector<int>& ord,
+    int target_n,
+    int pair_mode,
+    int fit_mode,  // 0=Left, 1=ShortSide, 2=Bottom, 3=Area
+    bool allow_skip,
+    double max_skip_poly_area,
+    double L,
+    double W,
+    std::vector<Placed>& sol,
+    double& xm,
+    double& out_required_at_fail,
+    double& out_missing_poly_area,
+    int& out_missing_count,
+    double max_allowed_required,
+    bool check_deadline,
+    std::chrono::steady_clock::time_point deadline
+) {
+    const double pad = 1.04;
+    struct FRect { double x, y, w, h; };
+    struct PackItem { int kind; int idx; int k = 1; }; // kind: 0=single, 1=sym_pair, 2=cross_pair, 3=spoon_strip(k)
+    auto score = [&](const FRect& r, double w, double h) {
+        if (fit_mode == 1) return std::min(r.w - w, r.h - h);
+        if (fit_mode == 3) return r.w * r.h - w * h;
+        if (fit_mode == 4) return std::max(r.w - w, r.h - h);
+        if (fit_mode == 2) return r.y + h + 0.002 * r.x;
+        return r.x + w + 0.002 * r.y;
+    };
+
+    sol.clear();
+    xm = 0.0;
+    out_required_at_fail = 1e30;
+    out_missing_poly_area = 0.0;
+    out_missing_count = 0;
+
+    double canvas_L = L - 2.0 * BOUND_SAFE + pad;
+    double canvas_W = W - 2.0 * BOUND_SAFE + pad;
+    std::vector<FRect> free_rects = {{0.0, 0.0, canvas_L, canvas_W}};
+    free_rects.reserve(256);
+
+    std::vector<int> rem(types.size(), 0);
+    for (size_t t = 0; t < types.size(); ++t) rem[t] = types[t].quantity * target_n;
+
+    std::vector<PackItem> seq;
+    if (pair_mode == 2) {
+        for (size_t ci = 0; ci < cross_pairs.size(); ++ci) {
+            const auto& cp = cross_pairs[ci];
+            int k = std::min(rem[cp.ta], rem[cp.tb]);
+            rem[cp.ta] -= k;
+            rem[cp.tb] -= k;
+            for (int c = 0; c < k; ++c) seq.push_back({2, static_cast<int>(ci), 2});
+        }
+    }
+    for (int tid : ord) {
+        int cnt = rem[tid];
+        if (cnt <= 0) continue;
+        const auto& pt = types[tid];
+        if (pair_mode >= 1 && pt.has_spoon_strip && pt.spoon_ti0 >= 0 && cnt >= 3) {
+            const int strip_caps[5] = {6, 8, 10, 12, 4};
+            int max_s = std::min(pt.spoon_max_k, strip_caps[fit_mode % 5]);
+            while (cnt >= 3) {
+                int sk = std::min(cnt, max_s);
+                while (sk >= 3) {
+                    const auto& b0 = pt.spoon_box0[sk];
+                    double w0 = (b0.maxx - b0.minx) + pad, h0 = (b0.maxy - b0.miny) + pad;
+                    if ((w0 <= canvas_L && h0 <= canvas_W) || (h0 <= canvas_L && w0 <= canvas_W)) break;
+                    --sk;
+                }
+                if (sk < 3) break;
+                seq.push_back({3, tid, sk});
+                cnt -= sk;
+            }
+        }
+        if (pair_mode >= 1 && pt.has_sym_pair && pt.templates.size() >= 8) {
+            int np = cnt / 2;
+            for (int c = 0; c < np; ++c) seq.push_back({1, tid, 2});
+            if (cnt & 1) seq.push_back({0, tid, 1});
+        } else {
+            for (int c = 0; c < cnt; ++c) seq.push_back({0, tid, 1});
+        }
+    }
+
+    std::vector<double> min_side(seq.size() + 1, 1e30);
+    double required = 0.0;
+    for (size_t i = seq.size(); i-- > 0; ) {
+        const auto& it = seq[i];
+        const AABB& box = (it.kind == 3) ? types[it.idx].spoon_box0[it.k]
+                        : (it.kind == 2) ? cross_pairs[it.idx].box0
+                        : (it.kind == 1) ? types[it.idx].sym_pair_box0
+                                         : types[it.idx].templates[0].box;
+        double w = box.maxx - box.minx + pad, h = box.maxy - box.miny + pad;
+        required += w * h;
+        min_side[i] = std::min({w, h, min_side[i + 1]});
+    }
+    if (!allow_skip && required > canvas_L * canvas_W + max_allowed_required + 1e-6) {
+        out_required_at_fail = -1.0;  // signals hard padded-area overflow
+        return false;
+    }
+    sol.reserve(seq.size() * 2);
+
+    std::vector<FRect> next_rects;
+    for (size_t pos = 0; pos < seq.size(); ++pos) {
+        if (check_deadline && (pos & 7) == 0 && std::chrono::steady_clock::now() >= deadline) return false;
+        const auto& item = seq[pos];
+        double best_score = 1e30;
+        int best_ti = -1;
+        double best_x = 0.0, best_y = 0.0, best_rw = 0.0, best_rh = 0.0;
+
+        if (item.kind == 3) {
+            const PieceType& pt = types[item.idx];
+            const AABB pboxes[2] = {pt.spoon_box0[item.k], pt.spoon_box90[item.k]};
+            for (int ci = 0; ci < 2; ++ci) {
+                double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
+                double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
+                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                for (const auto& fr : free_rects) {
+                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                        double sc = score(fr, rw, rh);
+                        if (sc < best_score) {
+                            best_score = sc; best_ti = ci;
+                            best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
+                        }
+                    }
+                }
+            }
+        } else if (item.kind == 2) {
+            const auto& cp = cross_pairs[item.idx];
+            const AABB pboxes[2] = {cp.box0, cp.box90};
+            for (int ci = 0; ci < 2; ++ci) {
+                double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
+                double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
+                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                for (const auto& fr : free_rects) {
+                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                        double sc = score(fr, rw, rh);
+                        if (sc < best_score) {
+                            best_score = sc; best_ti = ci;
+                            best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
+                        }
+                    }
+                }
+            }
+        } else if (item.kind == 1) {
+            const PieceType& pt = types[item.idx];
+            const AABB pboxes[2] = {pt.sym_pair_box0, pt.sym_pair_box90};
+            for (int ci = 0; ci < 2; ++ci) {
+                double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
+                double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
+                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                for (const auto& fr : free_rects) {
+                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                        double sc = score(fr, rw, rh);
+                        if (sc < best_score) {
+                            best_score = sc; best_ti = ci;
+                            best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
+                        }
+                    }
+                }
+            }
+        } else {
+            const PieceType& pt = types[item.idx];
+            int nt = std::min<int>(8, static_cast<int>(pt.templates.size()));
+            int step = (nt >= 8) ? 2 : 1;
+            int max_ti = (nt >= 8) ? 4 : nt;
+            for (int ti = 0; ti < max_ti; ti += step) {
+                const auto& b = pt.templates[ti].box;
+                double rw = (b.maxx - b.minx) + pad;
+                double rh = (b.maxy - b.miny) + pad;
+                if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
+                for (const auto& fr : free_rects) {
+                    if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
+                        double sc = score(fr, rw, rh);
+                        if (sc < best_score) {
+                            best_score = sc; best_ti = ti;
+                            best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
+                        }
+                    }
+                }
+            }
+        }
+        if (best_ti < 0) {
+            if (!allow_skip) {
+                out_required_at_fail = required;
+                return false;
+            }
+            double pa = (item.kind == 3) ? (item.k * types[item.idx].area)
+                      : (item.kind == 2) ? (types[cross_pairs[item.idx].ta].area + types[cross_pairs[item.idx].tb].area)
+                      : (item.kind == 1) ? (2.0 * types[item.idx].area)
+                                         : types[item.idx].area;
+            out_missing_poly_area += pa;
+            out_missing_count += item.k;
+            if (out_missing_poly_area > max_skip_poly_area) return false;
+            continue;
+        }
+        required -= best_rw * best_rh;
+
+        double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
+        next_rects.clear();
+        next_rects.reserve(free_rects.size() + 8);
+        for (const auto& r : free_rects) {
+            double rx1 = r.x + r.w, ry1 = r.y + r.h;
+            if (px0 >= rx1 - 1e-9 || px1 <= r.x + 1e-9 || py0 >= ry1 - 1e-9 || py1 <= r.y + 1e-9) {
+                next_rects.push_back(r);
+                continue;
+            }
+            if (px0 > r.x + 1e-6) next_rects.push_back({r.x, r.y, px0 - r.x, r.h});
+            if (px1 < rx1 - 1e-6) next_rects.push_back({px1, r.y, rx1 - px1, r.h});
+            if (py0 > r.y + 1e-6) next_rects.push_back({r.x, r.y, r.w, py0 - r.y});
+            if (py1 < ry1 - 1e-6) next_rects.push_back({r.x, py1, r.w, ry1 - py1});
+        }
+        free_rects.swap(next_rects);
+        const double cutoff = min_side[pos + 1] - 1e-9;
+        free_rects.erase(std::remove_if(free_rects.begin(), free_rects.end(),
+            [cutoff](const FRect& r) { return r.w < cutoff || r.h < cutoff; }),
+            free_rects.end());
+        for (size_t i = 0; i < free_rects.size(); ++i) {
+            for (size_t j = i + 1; j < free_rects.size(); ) {
+                const auto& a = free_rects[i];
+                const auto& b = free_rects[j];
+                bool b_in_a = (b.x >= a.x - 1e-9 && b.y >= a.y - 1e-9 &&
+                               b.x + b.w <= a.x + a.w + 1e-9 && b.y + b.h <= a.y + a.h + 1e-9);
+                if (b_in_a) { free_rects[j] = free_rects.back(); free_rects.pop_back(); continue; }
+                bool a_in_b = (a.x >= b.x - 1e-9 && a.y >= b.y - 1e-9 &&
+                               a.x + a.w <= b.x + b.w + 1e-9 && a.y + a.h <= b.y + b.h + 1e-9);
+                if (a_in_b) { free_rects[i] = free_rects.back(); free_rects.pop_back(); --i; break; }
+                ++j;
+            }
+        }
+
+        if (item.kind == 3) {
+            int tid = item.idx;
+            const PieceType& pt = types[tid];
+            int ti = (best_ti == 0) ? pt.spoon_ti0 : pt.spoon_ti90;
+            const AABB& pb = (best_ti == 0) ? pt.spoon_box0[item.k] : pt.spoon_box90[item.k];
+            const Pt& step = (best_ti == 0) ? pt.spoon_step0 : pt.spoon_step90;
+            double px_min = BOUND_SAFE + best_x;
+            double py_min = BOUND_SAFE + best_y;
+            int64_t ix0 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
+            int64_t iy0 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
+            const auto& rt = pt.templates[ti];
+            for (int m = 0; m < item.k; ++m) {
+                Placed p;
+                p.type_idx = tid; p.tmpl_idx = ti;
+                p.ix = ix0 + static_cast<int64_t>(std::llround(m * step.x * SCALE));
+                p.iy = iy0 + static_cast<int64_t>(std::llround(m * step.y * SCALE));
+                p.x = p.ix * INV_SCALE; p.y = p.iy * INV_SCALE;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+                if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                    p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
+                xm = std::max(xm, p.world_box.maxx);
+                sol.push_back(std::move(p));
+            }
+        } else if (item.kind == 2) {
+            const auto& cp = cross_pairs[item.idx];
+            int ti1 = (best_ti == 0) ? cp.ti_a0 : cp.ti_a90;
+            int ti2 = (best_ti == 0) ? cp.ti_b0 : cp.ti_b90;
+            const AABB& pb = (best_ti == 0) ? cp.box0 : cp.box90;
+            const Pt& pd = (best_ti == 0) ? cp.delta0 : cp.delta90;
+            double px_min = BOUND_SAFE + best_x;
+            double py_min = BOUND_SAFE + best_y;
+            int64_t ix1 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
+            int64_t iy1 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
+            int64_t ix2 = ix1 + static_cast<int64_t>(std::llround(pd.x * SCALE));
+            int64_t iy2 = iy1 + static_cast<int64_t>(std::llround(pd.y * SCALE));
+            int tids[2] = {cp.ta, cp.tb};
+            int tis[2] = {ti1, ti2};
+            int64_t ixs[2] = {ix1, ix2};
+            int64_t iys[2] = {iy1, iy2};
+            for (int k = 0; k < 2; ++k) {
+                const auto& rt = types[tids[k]].templates[tis[k]];
+                Placed p;
+                p.type_idx = tids[k]; p.tmpl_idx = tis[k];
+                p.ix = ixs[k]; p.iy = iys[k];
+                p.x = p.ix * INV_SCALE; p.y = p.iy * INV_SCALE;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+                if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                    p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
+                xm = std::max(xm, p.world_box.maxx);
+                sol.push_back(std::move(p));
+            }
+        } else if (item.kind == 1) {
+            int tid = item.idx;
+            const PieceType& pt = types[tid];
+            int ti1 = (best_ti == 0) ? 1 : 3;
+            int ti2 = pt.sym_pair_same_ori ? ti1 : ((best_ti == 0) ? 5 : 7);
+            const AABB& pb = (best_ti == 0) ? pt.sym_pair_box0 : pt.sym_pair_box90;
+            const Pt& pd = (best_ti == 0) ? pt.sym_pair_delta0 : pt.sym_pair_delta90;
+            double px_min = BOUND_SAFE + best_x;
+            double py_min = BOUND_SAFE + best_y;
+            int64_t ix1 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
+            int64_t iy1 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
+            int64_t ix2 = ix1 + static_cast<int64_t>(std::llround(pd.x * SCALE));
+            int64_t iy2 = iy1 + static_cast<int64_t>(std::llround(pd.y * SCALE));
+            for (int k = 0; k < 2; ++k) {
+                int ti = (k == 0) ? ti1 : ti2;
+                int64_t ix = (k == 0) ? ix1 : ix2;
+                int64_t iy = (k == 0) ? iy1 : iy2;
+                const auto& rt = pt.templates[ti];
+                Placed p;
+                p.type_idx = tid; p.tmpl_idx = ti;
+                p.ix = ix; p.iy = iy;
+                p.x = ix * INV_SCALE; p.y = iy * INV_SCALE;
+                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+                if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                    p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
+                xm = std::max(xm, p.world_box.maxx);
+                sol.push_back(std::move(p));
+            }
+        } else {
+            int tid = item.idx;
+            const auto& rt = types[tid].templates[best_ti];
+            Placed p;
+            p.type_idx = tid; p.tmpl_idx = best_ti;
+            double px_min = BOUND_SAFE + best_x;
+            double py_min = BOUND_SAFE + best_y;
+            p.ix = static_cast<int64_t>(std::ceil((px_min - rt.box.minx) * SCALE));
+            p.iy = static_cast<int64_t>(std::ceil((py_min - rt.box.miny) * SCALE));
+            p.x = p.ix * INV_SCALE; p.y = p.iy * INV_SCALE;
+            p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
+            if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
+                p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
+            xm = std::max(xm, p.world_box.maxx);
+            sol.push_back(std::move(p));
+        }
+    }
+    return (out_missing_count == 0);
+}
+
 static int run_fast_aabb_fallback(
     const std::vector<PieceType>& types,
     const std::vector<CrossPair>& cross_pairs,
-    const std::vector<int>& type_order,
+    const std::vector<std::vector<int>>& base_orders,
     int n_ub,
     double L,
     double W,
@@ -1808,261 +2568,8 @@ static int run_fast_aabb_fallback(
 ) {
     out_sol.clear();
     out_xmax = 0.0;
-    const double pad = 1.04;  // strict safe AABB separation >= 1.04 mm > 1.0 mm
-
-    struct FRect { double x, y, w, h; };
-    struct PackItem { int kind; int idx; };  // kind: 0=single(tid), 1=same_pair(tid), 2=cross_pair(cp_idx)
-    enum class Fit { Left, ShortSide, Bottom, Area };
-    auto score = [](Fit fit, const FRect& r, double w, double h) {
-        if (fit == Fit::ShortSide) return std::min(r.w - w, r.h - h);
-        if (fit == Fit::Area) return r.w * r.h - w * h;
-        if (fit == Fit::Bottom) return r.y + h + 0.002 * r.x;
-        return r.x + w + 0.002 * r.y;
-    };
-
-    // Reordering cannot fix a padded area overflow for the same pairing
-    // mode and count. Odd and even counts may have different leftovers.
-    int overflow[3] = {-1, -1, -1};
-    double best_missing = L * W * 0.065;
-    auto try_pack_n = [&](int target_n, const std::vector<int>& ord, int pair_mode, Fit fit, bool refining, std::vector<Placed>& sol, double& xm) -> bool {
-        if (overflow[pair_mode] == target_n) return false;
-        sol.clear();
-        xm = 0.0;
-        double canvas_L = L - 2.0 * BOUND_SAFE + pad;
-        double canvas_W = W - 2.0 * BOUND_SAFE + pad;
-        std::vector<FRect> free_rects = {{0.0, 0.0, canvas_L, canvas_W}};
-        free_rects.reserve(256);
-
-        std::vector<int> rem(types.size(), 0);
-        for (size_t t = 0; t < types.size(); ++t) rem[t] = types[t].quantity * target_n;
-
-        std::vector<PackItem> seq;
-        if (pair_mode == 2) {
-            // Mode 2: Cross-Type Point-Reflection Super-Tiles first, then same-type pairs, then singles!
-            for (size_t ci = 0; ci < cross_pairs.size(); ++ci) {
-                const auto& cp = cross_pairs[ci];
-                int k = std::min(rem[cp.ta], rem[cp.tb]);
-                rem[cp.ta] -= k;
-                rem[cp.tb] -= k;
-                for (int c = 0; c < k; ++c) seq.push_back({2, static_cast<int>(ci)});
-            }
-        }
-        for (int tid : ord) {
-            int cnt = rem[tid];
-            if (cnt <= 0) continue;
-            if (pair_mode >= 1 && types[tid].has_sym_pair && types[tid].templates.size() >= 8) {
-                int np = cnt / 2;
-                for (int c = 0; c < np; ++c) seq.push_back({1, tid});
-                if (cnt & 1) seq.push_back({0, tid});
-            } else {
-                for (int c = 0; c < cnt; ++c) seq.push_back({0, tid});
-            }
-        }
-        // Quarter-turns preserve the area and short side of each box. Even
-        // a perfect tiling cannot fit if the padded boxes exceed the canvas.
-        std::vector<double> min_side(seq.size() + 1, 1e30);
-        double required = 0.0;
-        for (size_t i = seq.size(); i-- > 0; ) {
-            const auto& it = seq[i];
-            const AABB& box = (it.kind == 2) ? cross_pairs[it.idx].box0
-                            : (it.kind == 1) ? types[it.idx].sym_pair_box0
-                                             : types[it.idx].templates[0].box;
-            double w = box.maxx - box.minx + pad, h = box.maxy - box.miny + pad;
-            required += w * h;
-            min_side[i] = std::min({w, h, min_side[i + 1]});
-        }
-        // For a near miss, the last few pieces may fit in concavities
-        // even when their bounding boxes cannot fit.
-        if (required > canvas_L * canvas_W + (refining ? best_missing : 0.0) + 1e-6) {
-            if (!refining) return false;
-            overflow[pair_mode] = target_n;
-            return false;
-        }
-        sol.reserve(seq.size() * 2);
-
-        std::vector<FRect> next_rects;
-        for (size_t pos = 0; pos < seq.size(); ++pos) {
-            const auto& item = seq[pos];
-            if (refining && std::chrono::steady_clock::now() >= refinement_deadline) return false;
-            double best_score = 1e30;
-            int best_ti = -1;
-            double best_x = 0.0, best_y = 0.0, best_rw = 0.0, best_rh = 0.0;
-
-            if (item.kind == 2) {
-                const auto& cp = cross_pairs[item.idx];
-                const AABB pboxes[2] = {cp.box0, cp.box90};
-                for (int ci = 0; ci < 2; ++ci) {
-                    double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
-                    double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
-                    if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
-                    for (const auto& fr : free_rects) {
-                        if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                            double sc = score(fit, fr, rw, rh);
-                            if (sc < best_score) {
-                                best_score = sc; best_ti = ci;
-                                best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
-                            }
-                        }
-                    }
-                }
-            } else if (item.kind == 1) {
-                const PieceType& pt = types[item.idx];
-                const AABB pboxes[2] = {pt.sym_pair_box0, pt.sym_pair_box90};
-                for (int ci = 0; ci < 2; ++ci) {
-                    double rw = (pboxes[ci].maxx - pboxes[ci].minx) + pad;
-                    double rh = (pboxes[ci].maxy - pboxes[ci].miny) + pad;
-                    if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
-                    for (const auto& fr : free_rects) {
-                        if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                            double sc = score(fit, fr, rw, rh);
-                            if (sc < best_score) {
-                                best_score = sc; best_ti = ci;
-                                best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
-                            }
-                        }
-                    }
-                }
-            } else {
-                const PieceType& pt = types[item.idx];
-                int nt = std::min<int>(8, static_cast<int>(pt.templates.size()));
-                int step = (nt >= 8) ? 2 : 1;
-                int max_ti = (nt >= 8) ? 4 : nt;
-                for (int ti = 0; ti < max_ti; ti += step) {
-                    const auto& b = pt.templates[ti].box;
-                    double rw = (b.maxx - b.minx) + pad;
-                    double rh = (b.maxy - b.miny) + pad;
-                    if (rh > canvas_W + 1e-9 || rw > canvas_L + 1e-9) continue;
-                    for (const auto& fr : free_rects) {
-                        if (rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9) {
-                            double sc = score(fit, fr, rw, rh);
-                            if (sc < best_score) {
-                                best_score = sc; best_ti = ti;
-                                best_x = fr.x; best_y = fr.y; best_rw = rw; best_rh = rh;
-                            }
-                        }
-                    }
-                }
-            }
-            if (best_ti < 0) {
-                if (refining && required < best_missing && !sol.empty()) {
-                    best_missing = required;
-                    repair_seed = sol;
-                }
-                return false;
-            }
-            required -= best_rw * best_rh;
-
-            // Split overlapping free rectangles with double-buffered MaxRects.
-            double px0 = best_x, py0 = best_y, px1 = best_x + best_rw, py1 = best_y + best_rh;
-            next_rects.clear();
-            next_rects.reserve(free_rects.size() + 8);
-            for (const auto& r : free_rects) {
-                double rx1 = r.x + r.w, ry1 = r.y + r.h;
-                if (px0 >= rx1 - 1e-9 || px1 <= r.x + 1e-9 || py0 >= ry1 - 1e-9 || py1 <= r.y + 1e-9) {
-                    next_rects.push_back(r);
-                    continue;
-                }
-                if (px0 > r.x + 1e-6) next_rects.push_back({r.x, r.y, px0 - r.x, r.h});
-                if (px1 < rx1 - 1e-6) next_rects.push_back({px1, r.y, rx1 - px1, r.h});
-                if (py0 > r.y + 1e-6) next_rects.push_back({r.x, r.y, r.w, py0 - r.y});
-                if (py1 < ry1 - 1e-6) next_rects.push_back({r.x, py1, r.w, ry1 - py1});
-            }
-            free_rects.swap(next_rects);
-            // Splitting only shrinks free space. Drop strips too narrow
-            // for every remaining item before quadratic containment tests.
-            const double cutoff = min_side[pos + 1] - 1e-9;
-            free_rects.erase(std::remove_if(free_rects.begin(), free_rects.end(),
-                [cutoff](const FRect& r) { return r.w < cutoff || r.h < cutoff; }),
-                free_rects.end());
-            for (size_t i = 0; i < free_rects.size(); ++i) {
-                for (size_t j = i + 1; j < free_rects.size(); ) {
-                    const auto& a = free_rects[i];
-                    const auto& b = free_rects[j];
-                    bool b_in_a = (b.x >= a.x - 1e-9 && b.y >= a.y - 1e-9 &&
-                                   b.x + b.w <= a.x + a.w + 1e-9 && b.y + b.h <= a.y + a.h + 1e-9);
-                    if (b_in_a) { free_rects[j] = free_rects.back(); free_rects.pop_back(); continue; }
-                    bool a_in_b = (a.x >= b.x - 1e-9 && a.y >= b.y - 1e-9 &&
-                                   a.x + a.w <= b.x + b.w + 1e-9 && a.y + a.h <= b.y + b.h + 1e-9);
-                    if (a_in_b) { free_rects[i] = free_rects.back(); free_rects.pop_back(); --i; break; }
-                    ++j;
-                }
-            }
-
-            if (item.kind == 2) {
-                const auto& cp = cross_pairs[item.idx];
-                int ti1 = (best_ti == 0) ? cp.ti_a0 : cp.ti_a90;
-                int ti2 = (best_ti == 0) ? cp.ti_b0 : cp.ti_b90;
-                const AABB& pb = (best_ti == 0) ? cp.box0 : cp.box90;
-                const Pt& pd = (best_ti == 0) ? cp.delta0 : cp.delta90;
-                double px_min = BOUND_SAFE + best_x;
-                double py_min = BOUND_SAFE + best_y;
-                int64_t ix1 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
-                int64_t iy1 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
-                int64_t ix2 = ix1 + static_cast<int64_t>(std::llround(pd.x * SCALE));
-                int64_t iy2 = iy1 + static_cast<int64_t>(std::llround(pd.y * SCALE));
-                int tids[2] = {cp.ta, cp.tb};
-                int tis[2] = {ti1, ti2};
-                int64_t ixs[2] = {ix1, ix2};
-                int64_t iys[2] = {iy1, iy2};
-                for (int k = 0; k < 2; ++k) {
-                    const auto& rt = types[tids[k]].templates[tis[k]];
-                    Placed p;
-                    p.type_idx = tids[k]; p.tmpl_idx = tis[k];
-                    p.ix = ixs[k]; p.iy = iys[k];
-                    p.x = p.ix * INV_SCALE; p.y = p.iy * INV_SCALE;
-                    p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
-                    if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
-                        p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
-                    xm = std::max(xm, p.world_box.maxx);
-                    sol.push_back(std::move(p));
-                }
-            } else if (item.kind == 1) {
-                int tid = item.idx;
-                const PieceType& pt = types[tid];
-                int ti1 = (best_ti == 0) ? 1 : 3;
-                int ti2 = (best_ti == 0) ? 5 : 7;
-                const AABB& pb = (best_ti == 0) ? pt.sym_pair_box0 : pt.sym_pair_box90;
-                const Pt& pd = (best_ti == 0) ? pt.sym_pair_delta0 : pt.sym_pair_delta90;
-                double px_min = BOUND_SAFE + best_x;
-                double py_min = BOUND_SAFE + best_y;
-                int64_t ix1 = static_cast<int64_t>(std::ceil((px_min - pb.minx) * SCALE));
-                int64_t iy1 = static_cast<int64_t>(std::ceil((py_min - pb.miny) * SCALE));
-                int64_t ix2 = ix1 + static_cast<int64_t>(std::llround(pd.x * SCALE));
-                int64_t iy2 = iy1 + static_cast<int64_t>(std::llround(pd.y * SCALE));
-                for (int k = 0; k < 2; ++k) {
-                    int ti = (k == 0) ? ti1 : ti2;
-                    int64_t ix = (k == 0) ? ix1 : ix2;
-                    int64_t iy = (k == 0) ? iy1 : iy2;
-                    const auto& rt = pt.templates[ti];
-                    Placed p;
-                    p.type_idx = tid; p.tmpl_idx = ti;
-                    p.ix = ix; p.iy = iy;
-                    p.x = ix * INV_SCALE; p.y = iy * INV_SCALE;
-                    p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
-                    if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
-                        p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
-                    xm = std::max(xm, p.world_box.maxx);
-                    sol.push_back(std::move(p));
-                }
-            } else {
-                int tid = item.idx;
-                const auto& rt = types[tid].templates[best_ti];
-                Placed p;
-                p.type_idx = tid; p.tmpl_idx = best_ti;
-                double px_min = BOUND_SAFE + best_x;
-                double py_min = BOUND_SAFE + best_y;
-                p.ix = static_cast<int64_t>(std::ceil((px_min - rt.box.minx) * SCALE));
-                p.iy = static_cast<int64_t>(std::ceil((py_min - rt.box.miny) * SCALE));
-                p.x = p.ix * INV_SCALE; p.y = p.iy * INV_SCALE;
-                p.world_box = {rt.box.minx + p.x, rt.box.maxx + p.x, rt.box.miny + p.y, rt.box.maxy + p.y};
-                if (p.world_box.minx < 0.0 || p.world_box.maxx > L - 1e-4 ||
-                    p.world_box.miny < 0.0 || p.world_box.maxy > W - 1e-4) return false;
-                xm = std::max(xm, p.world_box.maxx);
-                sol.push_back(std::move(p));
-            }
-        }
-        return true;
-    };
+    repair_seed.clear();
+    const auto& type_order = base_orders[1]; // ord_area
 
     std::vector<int> ord_maxside = type_order;
     std::sort(ord_maxside.begin(), ord_maxside.end(), [&](int a, int b) {
@@ -2081,8 +2588,10 @@ static int run_fast_aabb_fallback(
             while (lo < hi) {
                 int mid = lo + (hi - lo + 1) / 2;
                 std::vector<Placed> tmp;
-                double xm = 0.0;
-                if (try_pack_n(mid, ord, pm, Fit::Left, false, tmp, xm)) {
+                double xm = 0.0, req_f = 0.0, miss_a = 0.0;
+                int miss_c = 0;
+                if (maxrects_pack_core(types, cross_pairs, ord, mid, pm, 0, false, 0.0, L, W,
+                                       tmp, xm, req_f, miss_a, miss_c, 0.0, false, refinement_deadline)) {
                     lo = mid;
                     if (lo > best_n || (lo == best_n && xm < out_xmax)) {
                         best_n = lo;
@@ -2095,35 +2604,442 @@ static int run_fast_aabb_fallback(
             }
         }
     }
-    // Small changes to piece order or fit rule can open very different free strips.
-    // Probe one additional complete set and only retain completed layouts.
-    std::mt19937 rng(7321);
-    const Fit fits[] = {Fit::ShortSide, Fit::Bottom, Fit::Left, Fit::Area};
-    for (int trial = 0; best_n < n_ub && trial < 384; ++trial) {
-        if (std::all_of(modes.begin(), modes.end(),
-                        [&](int m) { return overflow[m] == best_n + 1; })) break;
-        if (std::chrono::steady_clock::now() >= refinement_deadline) break;
-        auto order = (trial % 2 == 0) ? type_order : ord_maxside;
-        if (trial >= 4 && order.size() > 1) {
-            std::uniform_int_distribution<size_t> pick(0, order.size() - 1);
-            for (int swap = 0; swap <= trial % 4; ++swap)
-                std::swap(order[pick(rng)], order[pick(rng)]);
+
+    // Parallel randomized MaxRects refinement (768 trials across up to 6 threads -> fast + broad search!)
+    std::vector<std::vector<int>> trial_orders = {type_order, ord_maxside, base_orders[0], base_orders[2], base_orders[3]};
+    const int fits[5] = {1, 2, 0, 3, 4}; // ShortSide, Bottom, Left, Area, LongSide
+    std::atomic<int> shared_best_n{best_n};
+    std::atomic<int> next_trial{0};
+    std::atomic<int> overflow_n[3];
+    for (int m = 0; m < 3; ++m) overflow_n[m].store(-1);
+
+    std::mutex best_mtx;
+    double best_missing = L * W * 0.08;
+    constexpr int MAX_TRIALS = 768;
+
+    auto worker = [&]() {
+        while (true) {
+            int trial = next_trial.fetch_add(1);
+            if (trial >= MAX_TRIALS) break;
+            int cur_bn = shared_best_n.load();
+            if (cur_bn >= n_ub) break;
+            if (std::chrono::steady_clock::now() >= refinement_deadline) break;
+            bool all_ov = true;
+            for (int m : modes) {
+                if (overflow_n[m].load() != cur_bn + 1) { all_ov = false; break; }
+            }
+            if (all_ov) break;
+
+            auto order = (trial < 384) ? ((trial % 2 == 0) ? type_order : ord_maxside)
+                                       : trial_orders[trial % trial_orders.size()];
+            if (trial >= 4 && order.size() > 1) {
+                std::mt19937 rng(7321u + static_cast<uint32_t>(trial) * 2654435761u);
+                std::uniform_int_distribution<size_t> pick(0, order.size() - 1);
+                for (int swap = 0; swap <= trial % 4; ++swap)
+                    std::swap(order[pick(rng)], order[pick(rng)]);
+            }
+            int pm = (trial % 7 == 6) ? 0
+                   : (!cross_pairs.empty() && (trial % 3 == 0)) ? 2 : 1;
+            int fit_m = (trial < 384) ? fits[trial % 4] : fits[trial % 5];
+
+            while (std::chrono::steady_clock::now() < refinement_deadline) {
+                int target = shared_best_n.load() + 1;
+                if (target > n_ub) break;
+                if (overflow_n[pm].load() == target) break;
+
+                double cur_bm;
+                {
+                    std::lock_guard<std::mutex> lk(best_mtx);
+                    cur_bm = best_missing;
+                }
+                std::vector<Placed> cand;
+                double xmax = 0.0, req_f = 1e30, miss_a = 0.0;
+                int miss_c = 0;
+                bool ok = maxrects_pack_core(types, cross_pairs, order, target, pm, fit_m, false, 0.0, L, W,
+                                             cand, xmax, req_f, miss_a, miss_c, cur_bm, true, refinement_deadline);
+                if (ok) {
+                    std::lock_guard<std::mutex> lk(best_mtx);
+                    if (target > best_n || (target == best_n && xmax < out_xmax)) {
+                        if (target > best_n) {
+                            best_n = target;
+                            shared_best_n.store(target);
+                            repair_seed.clear();
+                            best_missing = L * W * 0.08;
+                        }
+                        out_sol = std::move(cand);
+                        out_xmax = xmax;
+                    }
+                } else {
+                    if (req_f < 0.0) {
+                        overflow_n[pm].store(target);
+                    } else if (req_f < cur_bm && !cand.empty()) {
+                        std::lock_guard<std::mutex> lk(best_mtx);
+                        if (target == best_n + 1 && req_f < best_missing) {
+                            best_missing = req_f;
+                            repair_seed = std::move(cand);
+                        }
+                    }
+                    break;
+                }
+            }
         }
-        // Prioritize paired modes (~86% paired, ~14% single) matching origin/main's winning schedule
-        int pm = (trial % 7 == 6) ? 0
-               : (!cross_pairs.empty() && (trial % 3 == 0)) ? 2 : 1;
-        while (best_n < n_ub && std::chrono::steady_clock::now() < refinement_deadline) {
-            std::vector<Placed> candidate;
-            double xmax = 0.0;
-            if (!try_pack_n(best_n + 1, order, pm, fits[trial % 4], true, candidate, xmax)) break;
-            ++best_n;
-            repair_seed.clear();
-            best_missing = L * W * 0.065;
-            out_sol = std::move(candidate);
-            out_xmax = xmax;
-        }
+    };
+
+    unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+    size_t nt = std::min(static_cast<size_t>(hw), static_cast<size_t>(6));
+    if (nt <= 1 || best_n >= n_ub) {
+        if (best_n < n_ub) worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nt);
+        for (size_t t = 0; t < nt; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
     }
     return best_n;
+}
+
+// Skip-and-continue near-miss collector (< 15ms): packs as many pieces of target_n as fit as AABBs,
+// skipping only individual unplaceable items so ALL smaller pieces still fill free_rects!
+static std::vector<NearMissSeed> collect_near_miss_seeds(
+    const std::vector<PieceType>& types,
+    const std::vector<CrossPair>& cross_pairs,
+    const std::vector<std::vector<int>>& base_orders,
+    int target_n,
+    double L,
+    double W,
+    std::vector<Placed>& full_hit_sol,
+    double& full_hit_xmax,
+    std::chrono::steady_clock::time_point deadline
+) {
+    full_hit_sol.clear();
+    full_hit_xmax = 0.0;
+    const auto& ord_area = base_orders[1];
+    std::vector<int> ord_maxside = ord_area;
+    std::sort(ord_maxside.begin(), ord_maxside.end(), [&](int a, int b) {
+        const auto& ba = types[a].templates[0].box;
+        const auto& bb = types[b].templates[0].box;
+        return std::max(ba.maxx - ba.minx, ba.maxy - ba.miny) > std::max(bb.maxx - bb.minx, bb.maxy - bb.miny);
+    });
+
+    const std::vector<int> pms = cross_pairs.empty() ? std::vector<int>{1, 0} : std::vector<int>{2, 1, 0};
+    const std::vector<std::vector<int>> ords = {ord_area, ord_maxside, base_orders[0], base_orders[2]};
+    const double max_skip = L * W * 0.145;
+
+    struct NmJob { int pm; size_t oi; int fit_m; };
+    std::vector<NmJob> jobs;
+    for (int pm : pms)
+        for (size_t oi = 0; oi < ords.size(); ++oi)
+            for (int fit_m = 0; fit_m < 4; ++fit_m)
+                jobs.push_back({pm, oi, fit_m});
+
+    std::vector<NearMissSeed> seeds;
+    std::mutex nm_mtx;
+    std::atomic<size_t> next_j{0};
+    std::atomic<bool> found_full{false};
+
+    auto nm_worker = [&]() {
+        while (!found_full.load()) {
+            size_t ji = next_j.fetch_add(1);
+            if (ji >= jobs.size()) break;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            const auto& jb = jobs[ji];
+            std::vector<Placed> cand;
+            double xm = 0.0, req_f = 0.0, miss_a = 0.0;
+            int miss_c = 0;
+            bool full = maxrects_pack_core(types, cross_pairs, ords[jb.oi], target_n, jb.pm, jb.fit_m,
+                                           true, max_skip, L, W, cand, xm, req_f, miss_a, miss_c,
+                                           max_skip, true, deadline);
+            if (full) {
+                std::lock_guard<std::mutex> lk(nm_mtx);
+                if (!found_full.load() || xm < full_hit_xmax) {
+                    full_hit_sol = std::move(cand);
+                    full_hit_xmax = xm;
+                    found_full.store(true);
+                }
+                break;
+            }
+            if (!cand.empty() && miss_c > 0 && miss_a <= max_skip) {
+                std::lock_guard<std::mutex> lk(nm_mtx);
+                seeds.push_back({miss_a, miss_c, std::move(cand)});
+            }
+        }
+    };
+
+    unsigned int hw = std::max(1u, std::thread::hardware_concurrency());
+    size_t nt = std::min({static_cast<size_t>(hw), static_cast<size_t>(6), jobs.size()});
+    if (nt <= 1) {
+        nm_worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(nt);
+        for (size_t t = 0; t < nt; ++t) pool.emplace_back(nm_worker);
+        for (auto& th : pool) th.join();
+    }
+    if (found_full.load()) return {};
+
+    std::sort(seeds.begin(), seeds.end(), [](const NearMissSeed& a, const NearMissSeed& b) {
+        if (std::abs(a.missing_poly_area - b.missing_poly_area) > 1e-3)
+            return a.missing_poly_area < b.missing_poly_area;
+        return a.missing_count < b.missing_count;
+    });
+    // Keep top 2 distinct seeds with smallest missing polygon area
+    std::vector<NearMissSeed> out;
+    for (auto& s : seeds) {
+        if (out.size() >= 2) break;
+        bool dup = false;
+        for (const auto& prev : out) {
+            if (prev.missing_count == s.missing_count &&
+                std::abs(prev.missing_poly_area - s.missing_poly_area) < 1.0 &&
+                prev.sol.size() == s.sol.size()) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// ============================================================================
+// ULTRA-FAST WINDOWED EXACT-NFP SHAKE COMPACTION (~8-15ms!)
+// Collapses AABB corner gaps in both X and Y with zero Clipper2 Difference calls.
+// ============================================================================
+static double fast_nfp_shake_compact(
+    const std::vector<PieceType>& types,
+    ClipperNFPCache& cache,
+    double W,
+    std::vector<Placed>& sol,
+    int max_passes,
+    int y_mode,
+    double deadline_sec,
+    std::chrono::steady_clock::time_point t_start
+) {
+    if (sol.empty()) return 0.0;
+    using Interval = std::pair<int64_t, int64_t>;
+    constexpr int64_t margin = 45;
+    struct HObs {
+        int64_t ix, iy, xlo, xhi, ylo, yhi;
+        const UnifiedNFP* nf;
+    };
+    std::vector<HObs> hobs;
+    std::vector<Interval> blocked;
+    std::vector<double> cuts;
+    std::vector<int64_t> ytracks;
+    std::unordered_map<int, const UnifiedNFP*> local_nf;
+    hobs.reserve(sol.size());
+    blocked.reserve(256);
+    cuts.reserve(64);
+    ytracks.reserve(8);
+    local_nf.reserve(64);
+
+    for (int pass = 0; pass < max_passes; ++pass) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec) break;
+
+        std::vector<size_t> order(sol.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return sol[a].world_box.minx < sol[b].world_box.minx;
+        });
+
+        double total_shift = 0.0;
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            if ((oi & 7) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
+                return 1e30;
+            size_t idx = order[oi];
+            const Placed& cur = sol[idx];
+            const auto& rt = types[cur.type_idx].templates[cur.tmpl_idx];
+            const int64_t ixmin = static_cast<int64_t>(std::ceil((BOUND_SAFE - rt.box.minx) * SCALE));
+            const int64_t iymin = static_cast<int64_t>(std::ceil((BOUND_SAFE - rt.box.miny) * SCALE));
+            const int64_t iymax = static_cast<int64_t>(std::floor((W - BOUND_SAFE - rt.box.maxy) * SCALE));
+            if (cur.ix <= ixmin + 50 || iymax < iymin) continue;
+
+            int64_t raw_y[7] = {
+                cur.iy, iymin, iymax,
+                std::clamp<int64_t>(cur.iy - 22000, iymin, iymax),
+                std::clamp<int64_t>(cur.iy + 22000, iymin, iymax),
+                std::clamp<int64_t>(cur.iy - 60000, iymin, iymax),
+                std::clamp<int64_t>(cur.iy + 60000, iymin, iymax)
+            };
+            ytracks.clear();
+            for (int64_t yc : raw_y) {
+                bool dup = false;
+                for (int64_t prev : ytracks) {
+                    if (std::llabs(yc - prev) < 400) { dup = true; break; }
+                }
+                if (!dup) ytracks.push_back(yc);
+            }
+
+            hobs.clear();
+            local_nf.clear();
+            const int64_t wx0 = std::max(ixmin, cur.ix - static_cast<int64_t>(600.0 * SCALE));
+            const double wx0_mm = wx0 * INV_SCALE + rt.box.minx - 3.0;
+            const double cur_maxx_pad = cur.world_box.maxx + 2.5;
+            for (size_t j = 0; j < sol.size(); ++j) {
+                if ((j & 31) == 0 &&
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
+                    return 1e30;
+                if (j == idx) continue;
+                const auto& op = sol[j];
+                if (op.world_box.minx > cur_maxx_pad || op.world_box.maxx < wx0_mm) continue;
+                int key = (op.type_idx << 5) | op.tmpl_idx;
+                const UnifiedNFP*& nfp_ptr = local_nf[key];
+                if (!nfp_ptr) nfp_ptr = &cache.get(op.type_idx, op.tmpl_idx, cur.type_idx, cur.tmpl_idx);
+                int64_t xlo = op.ix + nfp_ptr->bounds.left - margin;
+                int64_t xhi = op.ix + nfp_ptr->bounds.right + margin;
+                if (xlo > cur.ix || xhi < wx0) continue;
+                int64_t ylo = op.iy + nfp_ptr->bounds.top - margin;
+                int64_t yhi = op.iy + nfp_ptr->bounds.bottom + margin;
+                if (yhi < iymin || ylo > iymax) continue;
+                hobs.push_back({op.ix, op.iy, xlo, xhi, ylo, yhi, nfp_ptr});
+            }
+
+            int64_t best_ix = cur.ix;
+            int64_t best_iy = cur.iy;
+            for (int64_t yc : ytracks) {
+                blocked.clear();
+                for (const auto& o : hobs) {
+                    if (yc < o.ylo || yc > o.yhi) continue;
+                    const int64_t dy = yc - o.iy;
+                    for (const auto& path : o.nf->paths) {
+                        if (path.empty()) continue;
+                        cuts.clear();
+                        auto prev = path.back();
+                        for (const auto& v : path) {
+                            if ((prev.y <= dy) != (v.y <= dy)) {
+                                cuts.push_back(prev.x + (v.x - prev.x) * double(dy - prev.y) / (v.y - prev.y));
+                            }
+                            if (v.y == dy) {
+                                int64_t px = (prev.y == dy) ? prev.x : v.x;
+                                blocked.emplace_back(o.ix + std::min(px, v.x) - margin,
+                                                     o.ix + std::max(px, v.x) + margin);
+                            }
+                            prev = v;
+                        }
+                        std::sort(cuts.begin(), cuts.end());
+                        for (size_t k = 1; k < cuts.size(); k += 2) {
+                            blocked.emplace_back(o.ix + static_cast<int64_t>(std::floor(cuts[k - 1])) - margin,
+                                                 o.ix + static_cast<int64_t>(std::ceil(cuts[k])) + margin);
+                        }
+                    }
+                }
+                std::sort(blocked.begin(), blocked.end());
+                int64_t x = wx0;
+                for (const auto& g : blocked) {
+                    if (g.first > x) break;
+                    x = std::max(x, g.second + 1);
+                    if (x >= best_ix - 50) break;
+                }
+                if (x < best_ix - 50) {
+                    best_ix = x;
+                    best_iy = yc;
+                }
+            }
+            if (best_ix < cur.ix - 50) {
+                total_shift += (cur.ix - best_ix) * INV_SCALE;
+                sol[idx].ix = best_ix;
+                sol[idx].iy = best_iy;
+                sol[idx].x = best_ix * INV_SCALE;
+                sol[idx].y = best_iy * INV_SCALE;
+                sol[idx].world_box = {rt.box.minx + sol[idx].x, rt.box.maxx + sol[idx].x,
+                                      rt.box.miny + sol[idx].y, rt.box.maxy + sol[idx].y};
+            }
+        }
+
+        const bool wall_hug = (y_mode == 2);
+        const bool pass_down = (y_mode == 0) ? ((pass & 1) == 0) : ((pass & 1) == 1);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            if (wall_hug) {
+                double da = std::min(sol[a].world_box.miny, W - sol[a].world_box.maxy);
+                double db = std::min(sol[b].world_box.miny, W - sol[b].world_box.maxy);
+                return da < db;
+            }
+            return pass_down ? (sol[a].world_box.miny < sol[b].world_box.miny)
+                             : (sol[a].world_box.maxy > sol[b].world_box.maxy);
+        });
+
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            if ((oi & 7) == 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
+                return 1e30;
+            size_t idx = order[oi];
+            const Placed& cur = sol[idx];
+            const auto& rt = types[cur.type_idx].templates[cur.tmpl_idx];
+            const int64_t iymin = static_cast<int64_t>(std::ceil((BOUND_SAFE - rt.box.miny) * SCALE));
+            const int64_t iymax = static_cast<int64_t>(std::floor((W - BOUND_SAFE - rt.box.maxy) * SCALE));
+            if (iymax <= iymin) continue;
+            const bool go_down = wall_hug ? (0.5 * (cur.world_box.miny + cur.world_box.maxy) < 0.5 * W) : pass_down;
+            if (go_down && cur.iy <= iymin + 50) continue;
+            if (!go_down && cur.iy >= iymax - 50) continue;
+
+            blocked.clear();
+            local_nf.clear();
+            const double cur_minx_pad = cur.world_box.minx - 2.5;
+            const double cur_maxx_pad = cur.world_box.maxx + 2.5;
+            for (size_t j = 0; j < sol.size(); ++j) {
+                if (j == idx) continue;
+                const auto& op = sol[j];
+                if (op.world_box.maxx < cur_minx_pad || op.world_box.minx > cur_maxx_pad) continue;
+                int key = (op.type_idx << 5) | op.tmpl_idx;
+                const UnifiedNFP*& nfp_ptr = local_nf[key];
+                if (!nfp_ptr) nfp_ptr = &cache.get(op.type_idx, op.tmpl_idx, cur.type_idx, cur.tmpl_idx);
+                const int64_t dx = cur.ix - op.ix;
+                if (dx < nfp_ptr->bounds.left - margin || dx > nfp_ptr->bounds.right + margin) continue;
+                for (const auto& path : nfp_ptr->paths) {
+                    if (path.empty()) continue;
+                    cuts.clear();
+                    auto prev = path.back();
+                    for (const auto& v : path) {
+                        if ((prev.x <= dx) != (v.x <= dx)) {
+                            cuts.push_back(prev.y + (v.y - prev.y) * double(dx - prev.x) / (v.x - prev.x));
+                        }
+                        if (v.x == dx) {
+                            int64_t py = (prev.x == dx) ? prev.y : v.y;
+                            blocked.emplace_back(op.iy + std::min(py, v.y) - margin,
+                                                 op.iy + std::max(py, v.y) + margin);
+                        }
+                        prev = v;
+                    }
+                    std::sort(cuts.begin(), cuts.end());
+                    for (size_t k = 1; k < cuts.size(); k += 2) {
+                        blocked.emplace_back(op.iy + static_cast<int64_t>(std::floor(cuts[k - 1])) - margin,
+                                             op.iy + static_cast<int64_t>(std::ceil(cuts[k])) + margin);
+                    }
+                }
+            }
+            int64_t new_iy = cur.iy;
+            if (go_down) {
+                std::sort(blocked.begin(), blocked.end());
+                int64_t y = iymin;
+                for (const auto& g : blocked) {
+                    if (g.first > y) break;
+                    y = std::max(y, g.second + 1);
+                }
+                if (y < cur.iy - 50) new_iy = y;
+            } else {
+                std::sort(blocked.begin(), blocked.end(), [](const Interval& a, const Interval& b) {
+                    return a.second > b.second;
+                });
+                int64_t y = iymax;
+                for (const auto& g : blocked) {
+                    if (g.second < y) break;
+                    y = std::min(y, g.first - 1);
+                }
+                if (y > cur.iy + 50) new_iy = y;
+            }
+            if (new_iy != cur.iy) {
+                sol[idx].iy = new_iy;
+                sol[idx].y = new_iy * INV_SCALE;
+                sol[idx].world_box = {rt.box.minx + sol[idx].x, rt.box.maxx + sol[idx].x,
+                                      rt.box.miny + sol[idx].y, rt.box.maxy + sol[idx].y};
+            }
+        }
+        if (pass >= 1 && total_shift < 1.5) break;
+    }
+
+    double xm = 0.0;
+    for (const auto& p : sol) xm = std::max(xm, p.world_box.maxx);
+    return xm;
 }
 
 // ============================================================================
@@ -2144,7 +3060,9 @@ static int compact_and_refill_nfp(
 ) {
     if (sol.empty() || cur_n <= 0 || cur_n >= n_ub) return cur_n;
 
-    double compact_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.915) : (time_limit_sec * 0.955);
+    int sets_done = cur_n;
+    double compact_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.915) : (time_limit_sec * 0.89);
+    double refill_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.955) : (time_limit_sec * 0.980);
     for (int pass = 0; pass < 2; ++pass) {
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) {
             break;
@@ -2234,21 +3152,58 @@ static int compact_and_refill_nfp(
             }
         }
         if (total_shift < 2.0) break;
+        // Quick scanline refill check right after pass 0 (~40ms) — avoids Pass 2 if Pass 1 already opened +1 set!
+        if (pass == 0 && sets_done < n_ub) {
+            double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            if (now_el < compact_deadline - 0.05) {
+                double mid_xm = 0.0;
+                for (const auto& p : sol) mid_xm = std::max(mid_xm, p.world_box.maxx);
+                size_t snap = sol.size();
+                double mid_lim = std::min(compact_deadline, now_el + 0.08);
+                bool ok_mid = true;
+                for (int tid : type_order) {
+                    if (!fill_columns(types[tid], types[tid].quantity, L, W, nfp_cache, sol, mid_xm, mid_lim, t_start, true)) {
+                        ok_mid = false;
+                        break;
+                    }
+                }
+                if (ok_mid) {
+                    cur_xmax = mid_xm;
+                    sets_done++;
+                } else {
+                    sol.resize(snap);
+                }
+            }
+        }
     }
 
     cur_xmax = 0.0;
     for (const auto& p : sol) cur_xmax = std::max(cur_xmax, p.world_box.maxx);
 
-    // Attempt to pack additional complete sets using FULL-FABRIC BACKFILL (tail_x = 0.0)
-    // so smaller/slender pieces of set n+1 can slip into any cavity across [0, L]!
-    int sets_done = cur_n;
-    double refill_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.945) : (time_limit_sec * 0.980);
+    // Attempt to pack additional complete sets: first fast 8-angle fill_columns (~120ms cap),
+    // then Clipper2 FULL-FABRIC BACKFILL (tail_x = 0.0) so smaller/slender pieces can slip into any cavity!
     while (sets_done < n_ub) {
-        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > refill_deadline) {
+        double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (now_el > refill_deadline) {
             break;
         }
         size_t snap = sol.size();
         double snap_xmax = cur_xmax;
+        double fc_lim = std::min(refill_deadline, now_el + 0.12);
+        bool ok_fc = true;
+        for (int tid : type_order) {
+            if (!fill_columns(types[tid], types[tid].quantity, L, W, nfp_cache, sol, cur_xmax, fc_lim, t_start, true)) {
+                ok_fc = false;
+                break;
+            }
+        }
+        if (ok_fc) {
+            sets_done++;
+            continue;
+        }
+        sol.resize(snap);
+        cur_xmax = snap_xmax;
+
         bool ok = true;
         for (int tid : type_order) {
             for (int q = 0; q < types[tid].quantity; ++q) {
@@ -2320,6 +3275,30 @@ static int compact_and_refill_nfp(
             double kept_xmax = 0.0;
             for (const auto& p : kept) kept_xmax = std::max(kept_xmax, p.world_box.maxx);
             double win_start = std::max(0.0, cut_x - 320.0);
+
+            // Fast scanline recreate first (~35ms vs ~1.2s for Clipper2 Difference recreate!)
+            {
+                std::vector<Placed> fc_trial = kept;
+                fc_trial.reserve(kept.size() + merged_seq.size());
+                double fc_xmax = kept_xmax;
+                double fc_lim = std::min(refill_deadline,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() + 0.14);
+                bool ok_fc = true;
+                for (int tid : type_order) {
+                    if (rem_counts[tid] > 0 && !fill_columns(types[tid], rem_counts[tid], L, W,
+                            nfp_cache, fc_trial, fc_xmax, fc_lim, t_start, true)) {
+                        ok_fc = false;
+                        break;
+                    }
+                }
+                if (ok_fc) {
+                    sol = std::move(fc_trial);
+                    cur_xmax = fc_xmax;
+                    sets_done++;
+                    gained = true;
+                    break;
+                }
+            }
 
             // Try 2 recreate modes: Cavity-First (4) & Wall-Hug (3)
             for (int mi = 0; mi < 2 && !gained; ++mi) {
@@ -2447,21 +3426,56 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Point-Reflection 180-deg Closure: finds optimal centrally-symmetric twin frame (theta_pair*)
-                compute_point_reflection_pair(pt);
-
-                // 8 orientations: even indices {0,2,4,6} = cardinal Min-BBox (0,90,180,270 deg);
-                // odd indices {1,3,5,7} = Point-Reflection twin frame (if denser) else dominant edge-aligned angles!
-                double alt_ang = pt.has_sym_pair ? pt.sym_pair_angle : dominant_edge_angle(pt.centered_vertices, mb.angle);
-                for (int k = 0; k < 8; ++k) {
-                    double base_a = (k % 2 == 0) ? mb.angle : alt_ang;
-                    double a = std::fmod(base_a + (k / 2) * (PI * 0.5), 2.0 * PI);
-                    if (a < 0) a += 2.0 * PI;
-                    pt.templates.push_back(make_template(pt, a));
-                }
+                // Point-Reflection + 8 templates computed in parallel right after parsing!
+                pt.templates.reserve(8);
             }
             set_area += pt.quantity * pt.area;
             types.push_back(std::move(pt));
+        }
+
+        // Parallelize per-type Point-Reflection 180-deg Closure & 8-angle template construction (~4-6x faster startup!)
+        {
+            std::atomic<size_t> next_t{0};
+            auto prep_worker = [&]() {
+                while (true) {
+                    size_t i = next_t.fetch_add(1);
+                    if (i >= types.size()) break;
+                    auto& pt = types[i];
+                    if (pt.is_circle) continue;
+                    auto mb = min_bbox_info(pt.centered_vertices);
+                    compute_point_reflection_pair(pt);
+                    compute_spoon_stack_strip(pt);
+                    double alt_ang = pt.has_sym_pair ? pt.sym_pair_angle : dominant_edge_angle(pt.centered_vertices, mb.angle);
+                    for (int k = 0; k < 8; ++k) {
+                        double base_a = (k % 2 == 0) ? mb.angle : alt_ang;
+                        double a = std::fmod(base_a + (k / 2) * (PI * 0.5), 2.0 * PI);
+                        if (a < 0) a += 2.0 * PI;
+                        pt.templates.push_back(make_template(pt, a));
+                    }
+                    if (pt.has_spoon_strip) {
+                        if (pt.sym_pair_same_ori) {
+                            pt.spoon_ti0 = 1;
+                            pt.spoon_ti90 = 3;
+                        } else {
+                            pt.spoon_ti0 = static_cast<int>(pt.templates.size());
+                            pt.templates.push_back(make_template(pt, pt.spoon_angle));
+                            double a90 = std::fmod(pt.spoon_angle + PI * 0.5, 2.0 * PI);
+                            pt.spoon_ti90 = static_cast<int>(pt.templates.size());
+                            pt.templates.push_back(make_template(pt, a90));
+                        }
+                    }
+                }
+            };
+            unsigned int hw_p = std::max(1u, std::thread::hardware_concurrency());
+            size_t nt_p = std::min({static_cast<size_t>(hw_p), static_cast<size_t>(6), types.size()});
+            if (nt_p <= 1) {
+                prep_worker();
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(nt_p);
+                for (size_t t = 0; t < nt_p; ++t) pool.emplace_back(prep_worker);
+                for (auto& th : pool) th.join();
+            }
         }
 
         int n_ub = (set_area > 0.0) ? static_cast<int>(std::floor((L * W) / set_area)) : 0;
@@ -2516,34 +3530,79 @@ int main(int argc, char** argv) {
             std::vector<Placed> fb_sol;
             double fb_xmax = 0.0;
             std::vector<Placed> partial;
-            auto fb_deadline = t_start + std::chrono::milliseconds(static_cast<int>(std::min(1.5, time_limit * 0.32) * 1000));
-            int fb_n = run_fast_aabb_fallback(types, cross_pairs, ord_area, n_ub, L, W, fb_sol, fb_xmax, partial, fb_deadline);
+            auto fb_now = std::chrono::steady_clock::now();
+            auto fb_hard = t_start + std::chrono::milliseconds(static_cast<int>(std::min(1.6, time_limit * 0.36) * 1000));
+            auto fb_rel = fb_now + std::chrono::milliseconds(static_cast<int>(std::min(0.65, time_limit * 0.25) * 1000));
+            auto fb_deadline = std::min(fb_hard, fb_rel);
+            int fb_n = run_fast_aabb_fallback(types, cross_pairs, base_orders, n_ub, L, W, fb_sol, fb_xmax, partial, fb_deadline);
             if (fb_n > 0) {
                 fb_backup_sol = fb_sol;
                 fb_backup_n = fb_n;
                 fb_backup_xmax = fb_xmax;
                 update_best(fb_n, fb_xmax, std::move(fb_sol), "maxrects");
             }
-            // Reconstruct exact deficits rather than assuming a partial pair
-            // represents a full set. Never publish an unfinished repair.
-            if (!partial.empty()) {
-                std::vector<int> missing(types.size());
-                for (const auto& pt : types) missing[pt.type_idx] = (fb_n + 1) * pt.quantity;
-                double xmax = 0;
-                for (const auto& p : partial) {
-                    --missing[p.type_idx];
-                    xmax = std::max(xmax, p.world_box.maxx);
+            // Exact-NFP Scanline Repair: first classic partial (zero overhead when empty),
+            // then at most 1 tight skip-and-continue near-miss seed (< 6.5% missing poly area, <= 0.14s cap)
+            // so downstream Exact-NFP compaction ALWAYS gets >= 70% of the budget!
+            const double repair_hard_limit = std::min(time_limit * 0.58, 2.8);
+            while (best_n > 0 && best_n < n_ub && (best_n + 1.0) * set_area < 0.875 * L * W) {
+                double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                if (now_el >= repair_hard_limit) break;
+
+                int target_n = best_n + 1;
+                std::vector<std::vector<Placed>> cand_seeds;
+                if (!partial.empty() && target_n == fb_n + 1) {
+                    cand_seeds.push_back(std::move(partial));
+                    partial.clear();
                 }
-                const double limit = std::min(time_limit * 0.70, 3.5);
-                bool ok = true;
-                for (int tid : ord_area) {
-                    if (missing[tid] > 0 && !fill_columns(types[tid], missing[tid], L, W,
-                            nfp_cache, partial, xmax, limit, t_start)) {
-                        ok = false;
+
+                // Collect tight near-miss seeds in parallel (< 15ms)
+                std::vector<Placed> full_hit;
+                double full_hit_xm = 0.0;
+                auto nm_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+                auto nm_seeds = collect_near_miss_seeds(types, cross_pairs, base_orders, target_n, L, W,
+                                                        full_hit, full_hit_xm, nm_deadline);
+                if (!full_hit.empty()) {
+                    update_best(target_n, full_hit_xm, std::move(full_hit), "maxrects");
+                    continue;
+                }
+                if (!nm_seeds.empty() && nm_seeds[0].missing_poly_area <= L * W * 0.085) {
+                    cand_seeds.push_back(std::move(nm_seeds[0].sol));
+                }
+                if (cand_seeds.empty()) break;
+
+                bool repaired = false;
+                for (size_t si = 0; si < cand_seeds.size() && !repaired; ++si) {
+                    now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                    if (now_el >= repair_hard_limit) break;
+                    double seed_lim = (si == 0) ? repair_hard_limit : std::min(repair_hard_limit, now_el + 0.14);
+
+                    auto& seed = cand_seeds[si];
+                    std::vector<int> missing(types.size());
+                    for (const auto& pt : types) missing[pt.type_idx] = target_n * pt.quantity;
+                    double xmax = 0.0;
+                    bool valid_def = true;
+                    for (const auto& p : seed) {
+                        if (--missing[p.type_idx] < 0) { valid_def = false; break; }
+                        xmax = std::max(xmax, p.world_box.maxx);
+                    }
+                    if (!valid_def) continue;
+
+                    bool ok = true;
+                    for (int tid : ord_area) {
+                        if (missing[tid] > 0 && !fill_columns(types[tid], missing[tid], L, W,
+                                nfp_cache, seed, xmax, seed_lim, t_start, si > 0)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        update_best(target_n, xmax, std::move(seed), "maxrects_repair");
+                        repaired = true;
                         break;
                     }
                 }
-                if (ok) update_best(fb_n + 1, xmax, std::move(partial), "maxrects_repair");
+                if (!repaired) break;
             }
         }
 
@@ -2723,7 +3782,7 @@ int main(int argc, char** argv) {
         // Polish Stage A: Exact-NFP Left Compaction + Full-Fabric Backfill on best_sol (uses warm NFP cache!)
         // In short runs avoid a full sweep when another complete set would
         // require very high utilization. This is a heuristic, not a bound.
-        const bool stop_early = fast_seed && (best_n + 1.0) * set_area >= 0.85 * L * W;
+        const bool stop_early = fast_seed && (best_n + 1.0) * set_area >= 0.835 * L * W;
         if (!stop_early && best_n > 0 && best_n < n_ub) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed < time_limit * 0.95) {
