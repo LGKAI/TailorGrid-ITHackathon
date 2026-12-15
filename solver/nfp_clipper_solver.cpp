@@ -654,8 +654,12 @@ struct CrossPair {
     double gain = 0.0;
 };
 
-static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& types) {
+static std::vector<CrossPair> compute_cross_type_pairs(
+    std::vector<PieceType>& types,
+    std::chrono::steady_clock::time_point deadline
+) {
     size_t n = types.size();
+    if (std::chrono::steady_clock::now() >= deadline) return {};
     struct PairJob { size_t i, j; };
     std::vector<PairJob> jobs;
     std::vector<std::vector<Pt>> hulls(n);
@@ -692,6 +696,7 @@ static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& t
     auto worker = [&]() {
         std::vector<Pt> comb;
         while (true) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
             size_t ji = next_job.fetch_add(1);
             if (ji >= jobs.size()) break;
             size_t i = jobs[ji].i, j = jobs[ji].j;
@@ -719,6 +724,7 @@ static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& t
 
             const double rel_cs[4][2] = {{1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0}};
             for (int rel_k = 0; rel_k < 4; ++rel_k) {
+                if (std::chrono::steady_clock::now() >= deadline) break;
                 double cr = rel_cs[rel_k][0], sr = rel_cs[rel_k][1];
                 std::vector<std::vector<Pt>> neg_rb_parts(B.base_parts.size());
                 for (size_t k = 0; k < B.base_parts.size(); ++k) {
@@ -738,10 +744,27 @@ static std::vector<CrossPair> compute_cross_type_pairs(std::vector<PieceType>& t
                 Paths64 nfp = (raw_sums.size() == 1) ? std::move(raw_sums) : Union(raw_sums, FillRule::NonZero);
                 if (nfp.empty()) continue;
 
+                auto inside_nfp = [&](Pt qv) -> bool {
+                    Point64 q{static_cast<int64_t>(std::llround(qv.x * SCALE)),
+                              static_cast<int64_t>(std::llround(qv.y * SCALE))};
+                    int winding = 0;
+                    for (const auto& pth : nfp) {
+                        auto pip = PointInPolygon(q, pth);
+                        if (pip == PointInPolygonResult::IsOn) return true;
+                        if (pip == PointInPolygonResult::IsInside) winding += IsPositive(pth) ? 1 : -1;
+                    }
+                    return (winding != 0);
+                };
+
                 for (const auto& path : nfp) {
                     size_t stride = std::max<size_t>(1, path.size() / 36);
                     for (size_t idx = 0; idx < path.size(); idx += stride) {
                         Pt v{path[idx].x * INV_SCALE, path[idx].y * INV_SCALE};
+                        double len = std::hypot(v.x, v.y);
+                        if (len > 1e-6) {
+                            Pt vs{v.x * (1.0 + 0.015 / len), v.y * (1.0 + 0.015 / len)};
+                            if (!inside_nfp(vs)) v = vs;
+                        }
                         comb.clear();
                         for (const auto& p : hull_a) comb.push_back(p);
                         for (const auto& p : hull_b) {
@@ -963,7 +986,7 @@ public:
 
     bool get_best_180_mate(int tid, int aa, Point64& out_delta) {
         int nt = static_cast<int>(types[tid].templates.size());
-        if (nt < 8 || types[tid].is_circle) return false;
+        if (aa < 0 || aa >= 8 || nt < 8 || types[tid].is_circle) return false;
         uint32_t mk = (static_cast<uint32_t>(tid) << 8) | static_cast<uint32_t>(aa);
         {
             std::lock_guard<std::mutex> lk(mate_mtx);
@@ -973,7 +996,7 @@ public:
                 return it->second.valid;
             }
         }
-        int ab = (aa + 4) % nt;
+        int ab = (aa + 4) % 8;
         const UnifiedNFP& nfp = get(tid, aa, tid, ab);
         const auto& ba = types[tid].templates[aa].box;
         const auto& bb = types[tid].templates[ab].box;
@@ -2842,10 +2865,13 @@ static double fast_nfp_shake_compact(
         });
 
         double total_shift = 0.0;
+        bool timed_out = false;
         for (size_t oi = 0; oi < order.size(); ++oi) {
             if ((oi & 7) == 0 &&
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
-                return 1e30;
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec) {
+                timed_out = true;
+                break;
+            }
             size_t idx = order[oi];
             const Placed& cur = sol[idx];
             const auto& rt = types[cur.type_idx].templates[cur.tmpl_idx];
@@ -2877,8 +2903,10 @@ static double fast_nfp_shake_compact(
             const double cur_maxx_pad = cur.world_box.maxx + 2.5;
             for (size_t j = 0; j < sol.size(); ++j) {
                 if ((j & 31) == 0 &&
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
-                    return 1e30;
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec) {
+                    timed_out = true;
+                    break;
+                }
                 if (j == idx) continue;
                 const auto& op = sol[j];
                 if (op.world_box.minx > cur_maxx_pad || op.world_box.maxx < wx0_mm) continue;
@@ -2893,6 +2921,7 @@ static double fast_nfp_shake_compact(
                 if (yhi < iymin || ylo > iymax) continue;
                 hobs.push_back({op.ix, op.iy, xlo, xhi, ylo, yhi, nfp_ptr});
             }
+            if (timed_out) break;
 
             int64_t best_ix = cur.ix;
             int64_t best_iy = cur.iy;
@@ -2946,6 +2975,8 @@ static double fast_nfp_shake_compact(
             }
         }
 
+        if (timed_out) break;
+
         const bool wall_hug = (y_mode == 2);
         const bool pass_down = (y_mode == 0) ? ((pass & 1) == 0) : ((pass & 1) == 1);
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -2960,8 +2991,10 @@ static double fast_nfp_shake_compact(
 
         for (size_t oi = 0; oi < order.size(); ++oi) {
             if ((oi & 7) == 0 &&
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec)
-                return 1e30;
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= deadline_sec) {
+                timed_out = true;
+                break;
+            }
             size_t idx = order[oi];
             const Placed& cur = sol[idx];
             const auto& rt = types[cur.type_idx].templates[cur.tmpl_idx];
@@ -3034,7 +3067,7 @@ static double fast_nfp_shake_compact(
                                       rt.box.miny + sol[idx].y, rt.box.maxy + sol[idx].y};
             }
         }
-        if (pass >= 1 && total_shift < 1.5) break;
+        if (timed_out || (pass >= 1 && total_shift < 1.5)) break;
     }
 
     double xm = 0.0;
@@ -3056,13 +3089,88 @@ static int compact_and_refill_nfp(
     std::vector<Placed>& sol,
     double& cur_xmax,
     double time_limit_sec,
-    std::chrono::steady_clock::time_point t_start
+    std::chrono::steady_clock::time_point t_start,
+    int primary_y_mode = 0
 ) {
     if (sol.empty() || cur_n <= 0 || cur_n >= n_ub) return cur_n;
 
     int sets_done = cur_n;
     double compact_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.915) : (time_limit_sec * 0.89);
     double refill_deadline = (time_limit_sec >= 25.0) ? (time_limit_sec * 0.955) : (time_limit_sec * 0.980);
+
+    // Stage 0: Ultra-fast X+Y NFP Shake Compaction (~15-40ms across entire fabric) + instant scanline refill!
+    // Collapses both horizontal AND vertical AABB gaps before slower Clipper2 Difference passes.
+    auto try_fast_refill_once = [&](std::vector<Placed>& cand, double& cand_xm, double lim_sec, bool try_8ang) -> bool {
+        size_t snap = cand.size();
+        double snap_xm = cand_xm;
+        bool ok = true;
+        for (int tid : type_order) {
+            if (!fill_columns(types[tid], types[tid].quantity, L, W, nfp_cache, cand, cand_xm, lim_sec, t_start, true)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+        cand.resize(snap);
+        cand_xm = snap_xm;
+        if (!try_8ang) return false;
+        double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (now_el >= lim_sec - 0.02) return false;
+        ok = true;
+        for (int tid : type_order) {
+            if (!fill_columns(types[tid], types[tid].quantity, L, W, nfp_cache, cand, cand_xm, lim_sec, t_start, false)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+        cand.resize(snap);
+        cand_xm = snap_xm;
+        return false;
+    };
+
+    {
+        double now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (now_el < compact_deadline - 0.08) {
+            std::vector<Placed> shake_a = sol;
+            double shake_lim = std::min(compact_deadline, now_el + std::min(0.32, time_limit_sec * 0.16));
+            double xm_a = fast_nfp_shake_compact(types, nfp_cache, W, shake_a, 3, primary_y_mode, shake_lim, t_start);
+            if (xm_a < 1e20) {
+                sol = std::move(shake_a);
+                cur_xmax = xm_a;
+                while (sets_done < n_ub) {
+                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                    if (el >= refill_deadline - 0.05) break;
+                    double rlim = std::min(refill_deadline, el + 0.14);
+                    if (try_fast_refill_once(sol, cur_xmax, rlim, true)) {
+                        sets_done++;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        now_el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (sets_done < n_ub && now_el < compact_deadline - 0.10) {
+            std::vector<Placed> shake_b = sol;
+            int alt_ym = (primary_y_mode == 2) ? 0 : 2;
+            double shake_lim = std::min(compact_deadline, now_el + std::min(0.20, time_limit_sec * 0.10));
+            double xm_b = fast_nfp_shake_compact(types, nfp_cache, W, shake_b, 2, alt_ym, shake_lim, t_start);
+            if (xm_b < 1e20) {
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                double rlim = std::min(refill_deadline, el + 0.12);
+                if (try_fast_refill_once(shake_b, xm_b, rlim, false)) {
+                    sol = std::move(shake_b);
+                    cur_xmax = xm_b;
+                    sets_done++;
+                } else if (xm_b < cur_xmax - 1.0) {
+                    sol = std::move(shake_b);
+                    cur_xmax = xm_b;
+                }
+            }
+        }
+    }
+
     for (int pass = 0; pass < 2; ++pass) {
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > compact_deadline) {
             break;
@@ -3433,8 +3541,16 @@ int main(int argc, char** argv) {
             types.push_back(std::move(pt));
         }
 
+        int n_ub = (set_area > 0.0) ? static_cast<int>(std::floor((L * W) / set_area)) : 0;
+
+        // A circle wider than the narrow fabric dimension cannot appear in any complete set.
+        for (const auto& pt : types) {
+            if (pt.is_circle && 2.0 * pt.radius > std::min(L, W)) n_ub = 0;
+        }
+
         // Parallelize per-type Point-Reflection 180-deg Closure & 8-angle template construction (~4-6x faster startup!)
-        {
+        auto prep_deadline = t_start + std::chrono::milliseconds(static_cast<int>(std::min(6.0, time_limit * 0.22) * 1000));
+        if (n_ub > 0) {
             std::atomic<size_t> next_t{0};
             auto prep_worker = [&]() {
                 while (true) {
@@ -3443,8 +3559,12 @@ int main(int argc, char** argv) {
                     auto& pt = types[i];
                     if (pt.is_circle) continue;
                     auto mb = min_bbox_info(pt.centered_vertices);
-                    compute_point_reflection_pair(pt);
-                    compute_spoon_stack_strip(pt);
+                    if (std::chrono::steady_clock::now() < prep_deadline) {
+                        compute_point_reflection_pair(pt);
+                    }
+                    if (std::chrono::steady_clock::now() < prep_deadline) {
+                        compute_spoon_stack_strip(pt);
+                    }
                     double alt_ang = pt.has_sym_pair ? pt.sym_pair_angle : dominant_edge_angle(pt.centered_vertices, mb.angle);
                     for (int k = 0; k < 8; ++k) {
                         double base_a = (k % 2 == 0) ? mb.angle : alt_ang;
@@ -3476,13 +3596,6 @@ int main(int argc, char** argv) {
                 for (size_t t = 0; t < nt_p; ++t) pool.emplace_back(prep_worker);
                 for (auto& th : pool) th.join();
             }
-        }
-
-        int n_ub = (set_area > 0.0) ? static_cast<int>(std::floor((L * W) / set_area)) : 0;
-
-        // A circle wider than the narrow fabric dimension cannot appear in any complete set.
-        for (const auto& pt : types) {
-            if (pt.is_circle && 2.0 * pt.radius > std::min(L, W)) n_ub = 0;
         }
 
         // Build diverse orderings including Lightweight ML Feature-Ranked Ordering!
@@ -3520,13 +3633,14 @@ int main(int argc, char** argv) {
         };
 
         // Expanded Cross-Type Point-Reflection Closure (pairs distinct concave piece types!)
-        auto cross_pairs = compute_cross_type_pairs(types);
+        auto cross_deadline = t_start + std::chrono::milliseconds(static_cast<int>(std::min(7.5, time_limit * 0.28) * 1000));
+        auto cross_pairs = (n_ub > 0) ? compute_cross_type_pairs(types, cross_deadline) : std::vector<CrossPair>{};
 
         // Seed the portfolio with MaxRects, retaining a complete fallback.
         std::vector<Placed> fb_backup_sol;
         int fb_backup_n = 0;
         double fb_backup_xmax = 1e30;
-        {
+        if (n_ub > 0) {
             std::vector<Placed> fb_sol;
             double fb_xmax = 0.0;
             std::vector<Placed> partial;
@@ -3566,8 +3680,10 @@ int main(int argc, char** argv) {
                     update_best(target_n, full_hit_xm, std::move(full_hit), "maxrects");
                     continue;
                 }
-                if (!nm_seeds.empty() && nm_seeds[0].missing_poly_area <= L * W * 0.085) {
-                    cand_seeds.push_back(std::move(nm_seeds[0].sol));
+                for (size_t ns = 0; ns < nm_seeds.size() && ns < 2; ++ns) {
+                    if (nm_seeds[ns].missing_poly_area <= L * W * 0.095) {
+                        cand_seeds.push_back(std::move(nm_seeds[ns].sol));
+                    }
                 }
                 if (cand_seeds.empty()) break;
 
@@ -3779,31 +3895,79 @@ int main(int argc, char** argv) {
         }
         for (auto& th : threads) th.join();
 
-        // Polish Stage A: Exact-NFP Left Compaction + Full-Fabric Backfill on best_sol (uses warm NFP cache!)
-        // In short runs avoid a full sweep when another complete set would
-        // require very high utilization. This is a heuristic, not a bound.
-        const bool stop_early = fast_seed && (best_n + 1.0) * set_area >= 0.835 * L * W;
+        // Polish Stage A: Parallel Multi-Strategy Exact-NFP Shake + Compaction + Backfill + LNS!
+        // Uses idle CPU cores during compaction to explore distinct (y_mode, piece_order) trajectories
+        // plus warm-cache NFP tiling without adding wall-clock overhead.
+        const bool stop_early = fast_seed && (best_n + 1.0) * set_area >= 0.840 * L * W;
         if (!stop_early && best_n > 0 && best_n < n_ub) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (elapsed < time_limit * 0.95) {
-                std::vector<Placed> polished = best_sol;
-                double p_xmax = best_xmax;
-                int p_n = compact_and_refill_nfp(types, nfp_cache, ord_ml, best_n, n_ub, L, W,
-                                                 polished, p_xmax, time_limit, t_start);
-                update_best(p_n, p_xmax, std::move(polished), "compaction");
+                const int base_n_snap = best_n;
+                const double base_xm_snap = best_xmax;
+                const std::vector<Placed> base_sol_snap = best_sol;
+                size_t polish_threads = std::min<size_t>(total_threads, fast_seed ? 4 : 3);
+                if (polish_threads <= 1) {
+                    std::vector<Placed> polished = base_sol_snap;
+                    double p_xmax = base_xm_snap;
+                    int p_n = compact_and_refill_nfp(types, nfp_cache, ord_ml, base_n_snap, n_ub, L, W,
+                                                     polished, p_xmax, time_limit, t_start, 0);
+                    update_best(p_n, p_xmax, std::move(polished), "compaction");
+                } else {
+                    std::vector<std::thread> p_pool;
+                    p_pool.reserve(polish_threads);
+                    for (size_t pi = 0; pi < polish_threads; ++pi) {
+                        p_pool.emplace_back([&, pi]() {
+                            if (pi < 3) {
+                                const std::vector<int>& ord_use = (pi == 0) ? ord_ml : (pi == 1) ? ord_area : ord_perim;
+                                int ym_use = (pi == 0) ? 0 : (pi == 1) ? 2 : 1;
+                                std::vector<Placed> polished = base_sol_snap;
+                                double p_xmax = base_xm_snap;
+                                int p_n = compact_and_refill_nfp(types, nfp_cache, ord_use, base_n_snap, n_ub, L, W,
+                                                                 polished, p_xmax, time_limit, t_start, ym_use);
+                                update_best(p_n, p_xmax, std::move(polished), "compaction");
+                            } else {
+                                // Parallel warm-cache Exact-NFP clustered/tiled search on 4th core
+                                double tile_lim = time_limit * 0.94;
+                                const int ks[2] = {2, 3};
+                                for (int ki = 0; ki < 2; ++ki) {
+                                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                                    if (el >= tile_lim - 0.08) break;
+                                    int k_sets = std::min(n_ub, ks[ki]);
+                                    std::vector<Placed> tsol;
+                                    double rew = 0.0;
+                                    int got = run_clipper_clustered_tiled(types, cross_pairs, nfp_cache, ord_area,
+                                                                          k_sets, (ki == 0) ? 0 : 4, 0, true,
+                                                                          n_ub, L, W, tsol, rew, tile_lim, t_start);
+                                    if (got > base_n_snap) {
+                                        double xm = 0.0;
+                                        for (const auto& p : tsol) xm = std::max(xm, p.world_box.maxx);
+                                        update_best(got, xm, std::move(tsol), "nfp_clustered");
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    for (auto& th : p_pool) th.join();
+                }
             }
         }
 
         if (gls_coord.joinable()) gls_coord.join();
 
-        bool use_gls = (gls_res.best_n > best_n) ||
-                       (gls_res.best_n == best_n && gls_res.best_n > 0 && gls_res.best_xmax < best_xmax);
+        // Preserve NFP candidate metadata BEFORE Stage-2 GLS so self-check verifies best_sol with its true set count!
+        int nfp_n = best_n;
+        double nfp_xmax = best_xmax;
+        std::string nfp_src = source_of_best;
+        std::string gls_src = "gls";
+
+        bool use_gls = (gls_res.best_n > nfp_n) ||
+                       (gls_res.best_n == nfp_n && gls_res.best_n > 0 && gls_res.best_xmax < nfp_xmax);
 
         // Polish Stage B (0.89 -> 0.98): Dedicated Warm-Start Stage-2 Global GLS Compaction on ALL threads
         // to squeeze +1 extra set into tight layouts (e.g., set_000700 / 800 / 900)!
         if (!gls_res.types.empty()) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-            int cur_top_n = use_gls ? gls_res.best_n : best_n;
+            int cur_top_n = use_gls ? gls_res.best_n : nfp_n;
             if (cur_top_n > 0 && cur_top_n < n_ub && elapsed < time_limit * 0.94) {
                 std::vector<gls_engine::ExtPlacement> ext;
                 if (use_gls) {
@@ -3812,9 +3976,7 @@ int main(int argc, char** argv) {
                         ext.push_back({pl.type_idx, pl.x, pl.y, pl.theta});
                     }
                     if (gls_engine::warm_start_push_more(gls_res, ext, gls_res.best_n, gls_res.best_xmax, L, W, time_limit, total_threads, t_start)) {
-                        best_n = gls_res.best_n;
-                        best_xmax = gls_res.best_xmax;
-                        source_of_best = "gls_stage2_push";
+                        gls_src = "gls_stage2_push";
                     }
                 } else {
                     ext.reserve(best_sol.size());
@@ -3823,11 +3985,8 @@ int main(int argc, char** argv) {
                         double th = pt.is_circle ? 0.0 : pt.templates[pl.tmpl_idx].theta;
                         ext.push_back({pl.type_idx, pl.x, pl.y, th});
                     }
-                    if (gls_engine::warm_start_push_more(gls_res, ext, best_n, best_xmax, L, W, time_limit, total_threads, t_start)) {
-                        use_gls = true;
-                        best_n = gls_res.best_n;
-                        best_xmax = gls_res.best_xmax;
-                        source_of_best = "nfp_warm_gls";
+                    if (gls_engine::warm_start_push_more(gls_res, ext, nfp_n, nfp_xmax, L, W, time_limit, total_threads, t_start)) {
+                        gls_src = "nfp_warm_gls";
                     }
                 }
             }
@@ -3909,10 +4068,6 @@ int main(int argc, char** argv) {
         };
 
         // Rank all valid candidates by exact self-check before writing JSON (eliminates n=0 from edge-case bugs!)
-        int nfp_n = best_n;
-        double nfp_xmax = best_xmax;
-        std::string nfp_src = source_of_best;
-
         bool gls_ok = (gls_res.best_n > 0) && check_gls_sol(gls_res);
         bool nfp_ok = (nfp_n > 0) && check_nfp_sol(best_sol, nfp_n);
 
@@ -3921,7 +4076,7 @@ int main(int argc, char** argv) {
             use_gls = true;
             best_n = gls_res.best_n;
             best_xmax = gls_res.best_xmax;
-            if (source_of_best != "nfp_warm_gls" && source_of_best != "gls_stage2_push") source_of_best = "gls";
+            source_of_best = gls_src;
         } else if (nfp_ok) {
             use_gls = false;
             best_n = nfp_n;
